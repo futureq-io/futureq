@@ -8,6 +8,7 @@ import (
 	"github.com/futureq-io/futureq/internal/config"
 	"github.com/futureq-io/futureq/internal/storage"
 	"github.com/futureq-io/futureq/pkg/utils"
+	pb "github.com/futureq-io/protocol/proto/go"
 	storagepb "github.com/futureq-io/protocol/proto/go/storage"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/zap"
@@ -146,51 +147,33 @@ func (s *DispatcherSuite) TestIsInFlight_TimedOutEntry_ReturnsFalse() {
 func (s *DispatcherSuite) TestIsExpired_ZeroTTL_NeverExpires() {
 	require := s.Require()
 
-	wakeCh := make(chan struct{}, 1)
-	hub := NewHub(NewRoundRobinStrategy(), zap.NewNop(), wakeCh)
-	backend := NewDirectDeleteBackend(s.db, zap.NewNop())
-	d := NewDeleter(backend, time.Hour, zap.NewNop())
-	disp := NewDispatcher(s.db, hub, d, time.Second, 5*time.Second, wakeCh, zap.NewNop())
-
 	msg := &storagepb.StoredMessage{
 		EnqueuedAtUnixMs: 1,
 		TtlMs:            0,
 	}
-	require.False(disp.isExpired(msg, time.Now().UnixMilli()))
+	require.False(isExpired(msg, time.Now().UnixMilli()))
 }
 
 func (s *DispatcherSuite) TestIsExpired_TTLElapsed_True() {
 	require := s.Require()
-
-	wakeCh := make(chan struct{}, 1)
-	hub := NewHub(NewRoundRobinStrategy(), zap.NewNop(), wakeCh)
-	backend := NewDirectDeleteBackend(s.db, zap.NewNop())
-	d := NewDeleter(backend, time.Hour, zap.NewNop())
-	disp := NewDispatcher(s.db, hub, d, time.Second, 5*time.Second, wakeCh, zap.NewNop())
 
 	nowMs := time.Now().UnixMilli()
 	msg := &storagepb.StoredMessage{
 		EnqueuedAtUnixMs: nowMs - 10_000,
 		TtlMs:            5_000,
 	}
-	require.True(disp.isExpired(msg, nowMs))
+	require.True(isExpired(msg, nowMs))
 }
 
 func (s *DispatcherSuite) TestIsExpired_TTLNotYetElapsed_False() {
 	require := s.Require()
-
-	wakeCh := make(chan struct{}, 1)
-	hub := NewHub(NewRoundRobinStrategy(), zap.NewNop(), wakeCh)
-	backend := NewDirectDeleteBackend(s.db, zap.NewNop())
-	d := NewDeleter(backend, time.Hour, zap.NewNop())
-	disp := NewDispatcher(s.db, hub, d, time.Second, 5*time.Second, wakeCh, zap.NewNop())
 
 	nowMs := time.Now().UnixMilli()
 	msg := &storagepb.StoredMessage{
 		EnqueuedAtUnixMs: nowMs,
 		TtlMs:            60_000,
 	}
-	require.False(disp.isExpired(msg, nowMs))
+	require.False(isExpired(msg, nowMs))
 }
 
 // ─── dispatchAll (standalone mode, no raft) ─────────────────────────────────
@@ -237,30 +220,35 @@ func (s *DispatcherSuite) TestRun_CancelStopsLoop() {
 func (s *DispatcherSuite) TestRun_WakeSignalTriggersImmediateScan() {
 	require := s.Require()
 
-	wakeCh := make(chan struct{}, 1)
-	hub := NewHub(NewRoundRobinStrategy(), zap.NewNop(), wakeCh)
+	wakeCh := make(chan struct{})
+	hub := NewHub(NewRoundRobinStrategy(), zap.NewNop(), nil)
 	backend := NewDirectDeleteBackend(s.db, zap.NewNop())
 	d := NewDeleter(backend, time.Hour, zap.NewNop())
-	// Long interval — only wakeCh can trigger a scan in reasonable time.
 	disp := NewDispatcher(s.db, hub, d, time.Hour, 5*time.Second, wakeCh, zap.NewNop())
+	disp.TimeBucket = time.Second
+	key := s.storeDueMessage("orders", []byte("wake"), 0, 0)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	done := make(chan struct{})
 	go func() { disp.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
 
-	// Register a consumer so HasConsumers returns true.
-	consumerCh := make(chan interface{}, 1)
-	_ = consumerCh
-	// (dispatcher has no messages to dispatch — just verifying Run doesn't deadlock)
-	wakeCh <- struct{}{}
+	wake := func() {
+		select {
+		case wakeCh <- struct{}{}:
+		case <-ctx.Done():
+			require.FailNow("dispatcher did not accept the wake signal")
+		}
+	}
+	wake() // The unbuffered send waits for the dispatcher to enter its loop.
 
-	// Give it a moment to process the wake signal.
-	time.Sleep(50 * time.Millisecond)
-
-	cancel()
+	consumerCh := make(chan *pb.QueueMessage, 1)
+	hub.Register("worker", "orders", "workers", consumerCh)
+	wake()
 	select {
-	case <-done:
-	case <-time.After(time.Second):
-		require.Fail("Run did not exit after cancel")
+	case msg := <-consumerCh:
+		require.Equal(key, msg.DeliveryTag)
+	case <-ctx.Done():
+		require.FailNow("dispatcher did not deliver the message after waking")
 	}
 }

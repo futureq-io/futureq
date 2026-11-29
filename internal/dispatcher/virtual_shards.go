@@ -1,11 +1,9 @@
 package dispatcher
 
 import (
-	"slices"
 	"sort"
 
 	"github.com/futureq-io/futureq/pkg/raft/metadata"
-	"github.com/futureq-io/futureq/pkg/utils"
 )
 
 // replicaMembership describes the local replica's contiguous block in the
@@ -97,38 +95,4 @@ func (r shardSlotRanges) next(slot int) int {
 		return -1
 	}
 	return max(slot, r[i].first)
-}
-
-// ownedShardSlots returns the union of local group ranges for the requested layouts.
-func (v InterestView) ownedShardSlots(layouts int) shardSlotRanges {
-	var owned shardSlotRanges
-	for count := 1; count <= utils.MaxVirtualShards; count *= 2 {
-		if layouts&count == 0 {
-			continue
-		}
-		if len(v.universal) != 0 {
-			owned = append(owned, shardSlotRange{count, 2 * count})
-			continue
-		}
-		for _, group := range v.groups {
-			if len(group.local) == 0 {
-				continue
-			}
-			first, end := group.replica.shardRange(count)
-			if first < end {
-				owned = append(owned, shardSlotRange{count + first, count + end})
-			}
-		}
-	}
-	slices.SortFunc(owned, func(a, b shardSlotRange) int { return a.first - b.first })
-	merged := owned[:0]
-	for _, r := range owned {
-		last := len(merged) - 1
-		if last >= 0 && r.first <= merged[last].end {
-			merged[last].end = max(merged[last].end, r.end)
-		} else {
-			merged = append(merged, r)
-		}
-	}
-	return merged
 }

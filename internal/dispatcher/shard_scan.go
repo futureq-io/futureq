@@ -2,13 +2,10 @@ package dispatcher
 
 import (
 	"bytes"
-	"context"
-	"sync"
 	"time"
 
 	"github.com/futureq-io/futureq/internal/storage"
 	"github.com/futureq-io/futureq/pkg/utils"
-	"go.uber.org/zap"
 )
 
 type shardScanRange struct {
@@ -133,197 +130,76 @@ func splitScanBudget(total, index, workers int) int {
 	return share
 }
 
-// Plan from the persisted layouts and add layouts observed in committed writes.
-// Unchanged layouts keep their lane cursors and idle hints.
-func (p *topicPreload) planShardScans(view InterestView, workers, layouts int) {
-	if len(p.shardScans) == 0 || p.layouts != layouts {
-		p.layouts = layouts
-		p.shardScans = splitShardScans(view, workers, layouts)
-		p.nextShardScan, p.nextDueShardScan = 0, 0
+const noDueBucket = ^uint64(0)
+
+type shardDueState struct {
+	cursor    scanCursor
+	revision  uint64
+	notBefore uint64
+	peek      bool // the bounded due range was empty; check for live keys
+}
+
+// A discovery lane owns this state until its result is returned to the
+// scheduler. Each shard has a frozen endpoint and its own cyclic cursor.
+type shardedDueScan struct {
+	shards    shardSlotRanges // zero denotes the unsharded time-ordered range
+	state     map[int]shardDueState
+	next      int
+	layouts   int
+	layoutRev uint64
+	idleUntil uint64
+	idleRev   uint64
+	watch     *storage.TopicRevision         // synchronous scan only
+	revisions *storage.TopicRevisionSnapshot // synchronous scan only
+}
+
+// A lane whose earliest hint is still in the future can stay idle even when
+// writes to other lanes have advanced the topic revision.
+func (scan *shardedDueScan) idle(last, revision uint64, shards *storage.TopicRevisionSnapshot) bool {
+	if scan == nil || scan.idleUntil <= last {
+		return false
 	}
-}
-
-func (job discoveryJob) laneIdle(lane *shardScanState, dueBucket uint64) bool {
-	return job.tracksRevision && lane.generation == job.repairGeneration &&
-		lane.cursor.shards.idle(dueBucket, job.revision, job.shardRevisions)
-}
-
-// Idle lanes have already had their due turn. A failed layout probe can
-// retry even if those lanes have no reason to wake.
-func (job discoveryJob) knownLanesIdle(dueBucket uint64) bool {
-	for i := range job.owner.shardScans {
-		if !job.laneIdle(&job.owner.shardScans[i], dueBucket) {
+	if scan.idleRev == revision {
+		return true
+	}
+	if shards == nil {
+		return false
+	}
+	for slot, version := range shards.Shards {
+		if version > scan.idleRev && scan.shards.next(slot) == slot {
 			return false
 		}
 	}
 	return true
 }
 
-// Reserve a lane for due work first. Rotate that priority separately from
-// the scan order used to fill the remaining lanes.
-func (d *Dispatcher) shardDiscoveryJobs(base discoveryJob, now time.Time) []discoveryJob {
-	p := base.owner
-	lanes := p.shardScans
-	parallel := min(len(lanes), max(base.dueSlots, base.futureSlots), d.Limits.Examined, d.Limits.Bytes)
-	if parallel <= 0 {
-		return nil
+func scanSlotRevision(revision uint64, shards *storage.TopicRevisionSnapshot, slot int) uint64 {
+	if shards != nil {
+		return shards.Shards[slot]
 	}
-	type selectedLane struct {
-		index       int
-		due, future bool
-	}
-	selected := make([]selectedLane, parallel)
-	n, dueLanes, futureLanes := 0, 0, 0
-	dueBucket := utils.CalculateBucket(now.UnixMilli(), d.TimeBucket)
-	lead := -1
-	if base.dueSlots > 0 {
-		for offset := range lanes {
-			index := (p.nextDueShardScan + offset) % len(lanes)
-			lane := &lanes[index]
-			if !base.laneIdle(lane, dueBucket) {
-				lead = index
-				future := base.futureSlots > 0 && !now.Before(lane.futureScanAt)
-				selected[0] = selectedLane{index: index, due: true, future: future}
-				n, dueLanes = 1, 1
-				if future {
-					futureLanes = 1
-				}
-				p.nextDueShardScan = (index + 1) % len(lanes)
-				break
-			}
-		}
-	}
-	start := p.nextShardScan
-	p.nextShardScan = (start + 1) % len(lanes)
-	for attempts := 0; attempts < len(lanes) && n < parallel; attempts++ {
-		index := (start + attempts) % len(lanes)
-		if index == lead {
-			continue
-		}
-		lane := &lanes[index]
-		dueReady := dueLanes < base.dueSlots && !base.laneIdle(lane, dueBucket)
-		futureReady := futureLanes < base.futureSlots && !now.Before(lane.futureScanAt)
-		if !dueReady && !futureReady {
-			continue
-		}
-		selected[n] = selectedLane{index: index, due: dueReady, future: futureReady}
-		n++
-		if dueReady {
-			dueLanes++
-		}
-		if futureReady {
-			futureLanes++
-		}
-	}
-	jobs := make([]discoveryJob, 0, n)
-	dueIndex, futureIndex := 0, 0
-	for index, slot := range selected[:n] {
-		lane := &lanes[slot.index]
-		job := base
-		job.shardLane, job.shards = slot.index, &lane.rangeKeys
-		job.dueSlots, job.futureSlots = 0, 0
-		if slot.due {
-			job.dueSlots = splitScanBudget(base.dueSlots, dueIndex, dueLanes)
-			dueIndex++
-		}
-		if slot.future {
-			job.futureSlots = splitScanBudget(base.futureSlots, futureIndex, futureLanes)
-			futureIndex++
-		}
-		job.examined = splitScanBudget(d.Limits.Examined, index, n)
-		job.bytes = splitScanBudget(d.Limits.Bytes, index, n)
-		if lane.generation == p.repairGeneration && lane.cursor.epoch == p.epoch {
-			job.cursor = lane.cursor
-		} else if prior := lane.cursor.shards; prior != nil {
-			// Retry rewinds the shard positions without resetting which shard
-			// gets the next turn.
-			job.cursor.shards = &shardedDueScan{shards: prior.shards, next: prior.next, state: make(map[int]shardDueState)}
-		}
-		job.futureAfter = lane.futureAfter
-		jobs = append(jobs, job)
-	}
-	return jobs
+	return revision
 }
 
-// One discovery worker owns the topic pass. Its shard scans report separately
-// and close their iterators before the shared snapshot is released.
-func (d *Dispatcher) runDiscoveryPass(ctx context.Context, jobs []discoveryJob, results chan<- discoveryResult) {
-	var source storage.IteratorSource = d.db
-	snapshots, canShareSnapshot := d.db.(storage.IteratorSnapshotter)
-	sharedSnapshot := len(jobs) > 1 && canShareSnapshot
-	if sharedSnapshot {
-		snapshot := snapshots.NewIteratorSnapshot()
-		defer func() {
-			if err := snapshot.Close(); err != nil {
-				d.logger.Warn("closing discovery snapshot failed", zap.Error(err))
-			}
-		}()
-		source = snapshot
+func dueShardOrder(shards *shardScanRange) shardSlotRanges {
+	if !shards.includeLegacy {
+		return shards.slots
 	}
-	var now int64
-	if len(jobs) > 1 {
-		now = time.Now().UnixMilli()
-	}
-	budget := &scanPayloadBudget{limit: int64(d.Limits.Bytes)}
-	budget.remaining.Store(budget.limit)
-	lead := scanPayloadAdmission{budget: budget, ctx: ctx}
-	follower := lead
-	if len(jobs) > 1 {
-		first := make(chan struct{})
-		lead.release = sync.OnceFunc(func() { close(first) })
-		follower.wait = first
-	}
-	run := func(job discoveryJob, admission scanPayloadAdmission) {
-		if admission.release != nil {
-			defer admission.release()
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		// A separate read transaction can block another lane from opening
-		// its iterator when bbolt needs to remap. Wait before opening it.
-		if !sharedSnapshot && !admission.awaitTurn() {
-			return
-		}
-		job.source, job.now = source, now
-		job.payloadAdmission = admission
-		result := d.discover(job)
-		if admission.release != nil {
-			admission.release()
-		}
-		select {
-		case results <- result:
-		case <-ctx.Done():
-		}
-	}
-	var running sync.WaitGroup
-	for _, job := range jobs[1:] {
-		running.Go(func() { run(job, follower) })
-	}
-	run(jobs[0], lead)
-	running.Wait()
+	return append(shardSlotRanges{{0, 1}}, shards.slots...)
 }
 
-func (d *Dispatcher) discoverySource() storage.IteratorSource {
-	if d.scanSource != nil {
-		return d.scanSource
+func dueShardBounds(hash, last uint64, slot int) (lower, dueEnd, end []byte) {
+	if slot == 0 {
+		return utils.TopicLowerBound(hash), utils.DueUpperBound(hash, last), shardScanBound(hash, 1)
 	}
-	return d.db
-}
-
-func (d *Dispatcher) recordFutureScan(p *topicPreload, result discoveryResult, backoff bool) {
-	after, next, idle := &p.after, &p.futureScanAfter, &p.futureScanIdle
-	if result.job.shards != nil {
-		lane := &p.shardScans[result.job.shardLane]
-		after, next, idle = &lane.futureAfter, &lane.futureScanAt, &lane.futureIdle
+	lower = shardScanBound(hash, slot)
+	if slot < 2*utils.MaxVirtualShards-1 {
+		end = shardScanBound(hash, slot+1)
+	} else {
+		end = topicScanEnd(hash)
 	}
-	*after = result.after
-	if !backoff {
-		*next, *idle = time.Time{}, 0
-		return
+	dueEnd = end
+	if last < utils.MaxVirtualTimeBucket {
+		dueEnd = utils.ShardStorageBucket(slot, last+1).Prefix(hash)
 	}
-	limit := max(d.interval, d.PreloadScanIdleMaxInterval)
-	delay := min(limit, max(d.interval, *idle))
-	*idle = delay + min(delay, limit-delay)
-	*next = time.Now().Add(*idle)
+	return lower, dueEnd, end
 }

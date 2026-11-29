@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -26,6 +27,7 @@ import (
 	"github.com/futureq-io/futureq/pkg/utils"
 	pb "github.com/futureq-io/protocol/proto/go"
 	storagepb "github.com/futureq-io/protocol/proto/go/storage"
+	"github.com/futureq-io/stormoar/v4/statemachine"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/zap"
@@ -61,7 +63,7 @@ func (s *SchedulerSuite) TestSchedulerBusyTopicCannotExhaustDiscoveryAdmission()
 			s.Run(fmt.Sprintf("%s/workers-%d", engine, workerCount), func() {
 				require := s.Require()
 
-				d, ledger := newPreloadTest(s.T(), engine)
+				d, ledger := newPreloadTest(&s.Suite, engine)
 				d.PreloadLookahead, d.PreloadMaxMessages = 0, 0
 				d.Limits.Candidates = 1
 				d.Limits.Workers = workerCount
@@ -71,7 +73,7 @@ func (s *SchedulerSuite) TestSchedulerBusyTopicCannotExhaustDiscoveryAdmission()
 				d.hub.Register("fast", "b-fast", "workers", fast)
 				var slowKeys [][]byte
 				for id := uint64(1); id <= 4; id++ {
-					slowKeys = append(slowKeys, putPipelineEvent(s.T(), d, "a-slow", id, time.Now().Add(-time.Minute).UnixMilli()))
+					slowKeys = append(slowKeys, putPipelineEvent(&s.Suite, d, "a-slow", id, time.Now().Add(-time.Minute).UnixMilli()))
 				}
 				// Seed two independently admitted scan results within the two-entry due
 				// allowance. Assigning one must not leave credits trapped by its busy topic.
@@ -110,7 +112,7 @@ func (s *SchedulerSuite) TestSchedulerBusyTopicCannotExhaustDiscoveryAdmission()
 				select {
 				case <-entered:
 				case <-time.After(time.Second):
-					s.T().Fatal("slow preparation did not start")
+					s.Require().FailNow("slow preparation did not start")
 				}
 				// On the regression the ready allowance fills; on the fix another topic
 				// can scan. Gate the late insert on either observable outcome.
@@ -124,7 +126,7 @@ func (s *SchedulerSuite) TestSchedulerBusyTopicCannotExhaustDiscoveryAdmission()
 					require.NoError(metrics.DeliveryQueueDepth.WithLabelValues("ready").Write(&m))
 					return m.GetGauge().GetValue() == 2
 				}, 500*time.Millisecond, time.Millisecond)
-				key := putPipelineEvent(s.T(), d, "b-fast", 99, time.Now().Add(-time.Minute).UnixMilli())
+				key := putPipelineEvent(&s.Suite, d, "b-fast", 99, time.Now().Add(-time.Minute).UnixMilli())
 				select {
 				case d.wakeCh <- struct{}{}:
 				default:
@@ -133,7 +135,7 @@ func (s *SchedulerSuite) TestSchedulerBusyTopicCannotExhaustDiscoveryAdmission()
 				case msg := <-fast:
 					require.Equal(key, msg.DeliveryTag)
 				case <-time.After(250 * time.Millisecond):
-					s.T().Fatal("busy topic exhausted admission while another preparation worker was idle")
+					s.Require().FailNow("busy topic exhausted admission while another preparation worker was idle")
 				}
 				releaseOnce.Do(func() { close(release) })
 				seen := make(map[string]bool)
@@ -143,7 +145,7 @@ func (s *SchedulerSuite) TestSchedulerBusyTopicCannotExhaustDiscoveryAdmission()
 						require.False(seen[string(msg.DeliveryTag)])
 						seen[string(msg.DeliveryTag)] = true
 					case <-time.After(time.Second):
-						s.T().Fatal("evicted ready candidates were not rediscovered after preparation resumed")
+						s.Require().FailNow("evicted ready candidates were not rediscovered after preparation resumed")
 					}
 				}
 				for _, key := range slowKeys {
@@ -159,7 +161,7 @@ func (s *SchedulerSuite) TestSchedulerUnfitBatchBacksOffDiscovery() {
 		s.Run(engine, func() {
 			require := s.Require()
 
-			d, ledger := newPreloadTest(s.T(), engine)
+			d, ledger := newPreloadTest(&s.Suite, engine)
 			d.PreloadLookahead, d.PreloadMaxMessages = 0, 0
 			d.interval = time.Second
 			d.Limits.Bytes = 1024
@@ -168,7 +170,7 @@ func (s *SchedulerSuite) TestSchedulerUnfitBatchBacksOffDiscovery() {
 				queues[i] = make(chan *pb.QueueMessage, 1)
 				d.hub.Register(fmt.Sprintf("%02d%s", i, strings.Repeat("u", 80)), "orders", "", queues[i])
 			}
-			key := putPipelineEvent(s.T(), d, "orders", 1, time.Now().Add(-time.Minute).UnixMilli())
+			key := putPipelineEvent(&s.Suite, d, "orders", 1, time.Now().Add(-time.Minute).UnixMilli())
 			counted := &schedulerScanDB{DB: d.db}
 			d.db = counted
 			var logs bytes.Buffer
@@ -204,18 +206,18 @@ func (s *SchedulerSuite) TestSchedulerLateScanCannotRetainBusyTopicAdmission() {
 		s.Run(engine, func() {
 			require := s.Require()
 
-			d, ledger := newPreloadTest(s.T(), engine)
+			d, ledger := newPreloadTest(&s.Suite, engine)
 			d.Limits.Candidates = 1
 			d.Limits.ValidationTimeout = time.Second
 			slow, fast := make(chan *pb.QueueMessage, 8), make(chan *pb.QueueMessage, 1)
 			d.hub.Register("slow", "a-slow", "workers", slow)
 			d.hub.Register("fast", "b-fast", "workers", fast)
 			due := time.Now().Add(100 * time.Millisecond).UnixMilli()
-			keys := [][]byte{putPipelineEvent(s.T(), d, "a-slow", 1, due)}
+			keys := [][]byte{putPipelineEvent(&s.Suite, d, "a-slow", 1, due)}
 			require.Zero(d.dispatchAll())
 			require.Equal(1, d.preloadCount)
 			for id := uint64(2); id <= 4; id++ {
-				keys = append(keys, putPipelineEvent(s.T(), d, "a-slow", id, time.Now().Add(-time.Minute).UnixMilli()))
+				keys = append(keys, putPipelineEvent(&s.Suite, d, "a-slow", id, time.Now().Add(-time.Minute).UnixMilli()))
 			}
 			scanEntered, releaseScan := make(chan struct{}), make(chan struct{})
 			var scanFirst atomic.Bool
@@ -254,12 +256,12 @@ func (s *SchedulerSuite) TestSchedulerLateScanCannotRetainBusyTopicAdmission() {
 			select {
 			case <-scanEntered:
 			case <-time.After(time.Second):
-				s.T().Fatal("scan did not start before cached deadline")
+				s.Require().FailNow("scan did not start before cached deadline")
 			}
 			select {
 			case <-prepareEntered:
 			case <-time.After(time.Second):
-				s.T().Fatal("blocked scan prevented cached preparation")
+				s.Require().FailNow("blocked scan prevented cached preparation")
 			}
 			stopScan.Do(func() { close(releaseScan) })
 			// Before release, the blocked scan always occupies one discovery slot.
@@ -269,7 +271,7 @@ func (s *SchedulerSuite) TestSchedulerLateScanCannotRetainBusyTopicAdmission() {
 				require.NoError(metrics.DeliveryQueueDepth.WithLabelValues("discovery").Write(&m))
 				return m.GetGauge().GetValue() == 0
 			}, 500*time.Millisecond, time.Millisecond)
-			fastKey := putPipelineEvent(s.T(), d, "b-fast", 99, time.Now().Add(-time.Minute).UnixMilli())
+			fastKey := putPipelineEvent(&s.Suite, d, "b-fast", 99, time.Now().Add(-time.Minute).UnixMilli())
 			select {
 			case d.wakeCh <- struct{}{}:
 			default:
@@ -278,7 +280,7 @@ func (s *SchedulerSuite) TestSchedulerLateScanCannotRetainBusyTopicAdmission() {
 			case msg := <-fast:
 				require.Equal(fastKey, msg.DeliveryTag)
 			case <-time.After(250 * time.Millisecond):
-				s.T().Fatal("late scan result retained global due credits for a busy topic")
+				s.Require().FailNow("late scan result retained global due credits for a busy topic")
 			}
 			stopPrepare.Do(func() { close(releasePrepare) })
 			seen := make(map[string]bool)
@@ -288,7 +290,7 @@ func (s *SchedulerSuite) TestSchedulerLateScanCannotRetainBusyTopicAdmission() {
 					require.False(seen[string(msg.DeliveryTag)])
 					seen[string(msg.DeliveryTag)] = true
 				case <-time.After(time.Second):
-					s.T().Fatal("late-scan candidates did not recover after busy job completed")
+					s.Require().FailNow("late-scan candidates did not recover after busy job completed")
 				}
 			}
 			for _, key := range keys {
@@ -301,14 +303,14 @@ func (s *SchedulerSuite) TestSchedulerLateScanCannotRetainBusyTopicAdmission() {
 func (s *SchedulerSuite) TestReleaseReadyPreservesFuturePayloadsAndRewindsRepair() {
 	require := s.Require()
 
-	d, _ := newPreloadTest(s.T(), "pebble")
+	d, _ := newPreloadTest(&s.Suite, "pebble")
 	d.Limits.Candidates = 3
 	d.hub.Register("local", "orders", "workers", make(chan *pb.QueueMessage, 8))
 	now := time.Now().UnixMilli()
 	for id := uint64(1); id <= 3; id++ {
-		putPipelineEvent(s.T(), d, "orders", id, now-1000)
+		putPipelineEvent(&s.Suite, d, "orders", id, now-1000)
 	}
-	future := putPipelineEvent(s.T(), d, "orders", 4, now+5000)
+	future := putPipelineEvent(&s.Suite, d, "orders", 4, now+5000)
 	p := &topicPreload{epoch: d.hub.InterestView("orders").Epoch}
 	scanned := d.collectTopic("orders", now)
 	require.Len(scanned.items, 3)
@@ -342,11 +344,11 @@ func (s *SchedulerSuite) TestReleaseReadyPreservesFuturePayloadsAndRewindsRepair
 func (s *SchedulerSuite) TestFutureOnlyDiscoveryDoesNotScanOrAdvanceDueCursor() {
 	require := s.Require()
 
-	d, _ := newPreloadTest(s.T(), "pebble")
+	d, _ := newPreloadTest(&s.Suite, "pebble")
 	d.hub.Register("local", "orders", "workers", make(chan *pb.QueueMessage, 4))
 	now := time.Now().UnixMilli()
-	due := putPipelineEvent(s.T(), d, "orders", 1, now-1000)
-	future := putPipelineEvent(s.T(), d, "orders", 2, now+5000)
+	due := putPipelineEvent(&s.Suite, d, "orders", 1, now-1000)
+	future := putPipelineEvent(&s.Suite, d, "orders", 2, now+5000)
 	counted := &schedulerScanDB{DB: d.db}
 	d.db = counted
 	cursor := scanCursor{epoch: d.hub.InterestView("orders").Epoch, after: append(append([]byte(nil), due...), 0)}
@@ -362,7 +364,7 @@ func (s *SchedulerSuite) TestFutureOnlyDiscoveryDoesNotScanOrAdvanceDueCursor() 
 func (s *SchedulerSuite) TestSchedulerFailedTopicsReleasePrefetchDuringBackoff() {
 	require := s.Require()
 
-	d, ledger := newPipelineTest(s.T())
+	d, ledger := newPipelineTest(&s.Suite)
 	d.Limits.Candidates = 1
 	d.Limits.ValidationTimeout = time.Second
 	d.interval = time.Second
@@ -370,7 +372,7 @@ func (s *SchedulerSuite) TestSchedulerFailedTopicsReleasePrefetchDuringBackoff()
 	for _, topic := range []string{"a-fail", "b-fail"} {
 		d.hub.Register(topic, topic, "workers", make(chan *pb.QueueMessage, 4))
 		for id := uint64(1); id <= 3; id++ {
-			putPipelineEvent(s.T(), d, topic, id, time.Now().Add(-time.Minute).UnixMilli())
+			putPipelineEvent(&s.Suite, d, topic, id, time.Now().Add(-time.Minute).UnixMilli())
 		}
 	}
 	d.hub.Register("fast", "c-fast", "workers", fast)
@@ -399,7 +401,7 @@ func (s *SchedulerSuite) TestSchedulerFailedTopicsReleasePrefetchDuringBackoff()
 		select {
 		case <-entered:
 		case <-time.After(time.Second):
-			s.T().Fatal("both preparation workers did not start")
+			s.Require().FailNow("both preparation workers did not start")
 		}
 	}
 	require.Eventually(func() bool {
@@ -407,13 +409,13 @@ func (s *SchedulerSuite) TestSchedulerFailedTopicsReleasePrefetchDuringBackoff()
 		require.NoError(metrics.DeliveryQueueDepth.WithLabelValues("ready").Write(&m))
 		return m.GetGauge().GetValue() == 2
 	}, 500*time.Millisecond, time.Millisecond)
-	key := putPipelineEvent(s.T(), d, "c-fast", 99, time.Now().Add(-time.Minute).UnixMilli())
+	key := putPipelineEvent(&s.Suite, d, "c-fast", 99, time.Now().Add(-time.Minute).UnixMilli())
 	once.Do(func() { close(release) })
 	select {
 	case msg := <-fast:
 		require.Equal(key, msg.DeliveryTag)
 	case <-time.After(250 * time.Millisecond):
-		s.T().Fatal("failed topics retained prefetch credits during their one-second backoff")
+		s.Require().FailNow("failed topics retained prefetch credits during their one-second backoff")
 	}
 }
 
@@ -430,10 +432,12 @@ func (db *workloadDB) Get(key []byte) ([]byte, io.Closer, error) {
 	}
 	return db.DB.Get(key)
 }
+
 func (db *workloadDB) NewIter(opts *storage.IterOptions) (storage.Iterator, error) {
 	db.scans.Add(1)
 	return db.DB.NewIter(opts)
 }
+
 func workloadInt(name string, fallback int) int {
 	n, err := strconv.Atoi(os.Getenv(name))
 	if err != nil {
@@ -441,6 +445,7 @@ func workloadInt(name string, fallback int) int {
 	}
 	return n
 }
+
 func workloadCPU() float64 {
 	var u syscall.Rusage
 	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
@@ -638,7 +643,7 @@ func (s *SchedulerSuite) TestSchedulerWorkload() {
 		select {
 		case <-received:
 		case <-timeout.C:
-			s.T().Fatal("workload delivery stalled")
+			s.Require().FailNow("workload delivery stalled")
 		}
 	}
 	elapsed := time.Since(started).Seconds()
@@ -682,6 +687,7 @@ func workloadEnqueueBuckets(topics int) []workloadBucket {
 	}
 	return result
 }
+
 func workloadQuantile(buckets []workloadBucket, q float64) float64 {
 	if len(buckets) == 0 {
 		return 0
@@ -699,7 +705,7 @@ func (s *SchedulerSuite) TestSchedulerIdleWorkload() {
 	if os.Getenv("FUTUREQ_IDLE_WORKLOAD") == "" {
 		s.T().Skip("opt-in idle measurement")
 	}
-	d, _ := newPipelineTest(s.T())
+	d, _ := newPipelineTest(&s.Suite)
 	if os.Getenv("FUTUREQ_WORKLOAD_MODE") != "due-only" {
 		d.PreloadLookahead = time.Second
 		d.PreloadMaxMessages = 512
@@ -720,4 +726,180 @@ func (s *SchedulerSuite) TestSchedulerIdleWorkload() {
 	cpu = workloadCPU() - cpu
 	runtime.ReadMemStats(&after)
 	s.T().Logf("IDLE active=%s mode=%s cpu_seconds=%.6f allocated_bytes=%d scans=%d", os.Getenv("FUTUREQ_IDLE_ACTIVE"), os.Getenv("FUTUREQ_WORKLOAD_MODE"), cpu, after.TotalAlloc-before.TotalAlloc, db.scans.Load())
+}
+
+func newPipelineTest(s *suite.Suite) (*Dispatcher, *DeliveryLedger) {
+	require := s.Require()
+	s.T().Helper()
+	db, err := storage.NewPebble(config.Pebble{Mode: "memory"}, zap.NewNop())
+	require.NoError(err)
+	s.T().Cleanup(func() { require.NoError(db.Close()) })
+	wake := make(chan struct{}, 1)
+	hub := NewHub(NewRoundRobinStrategy(), zap.NewNop(), wake)
+	ledger := NewDeliveryLedger(db, hub.LocalDeliveryRecipients, NewDirectDeleteBackend(db, zap.NewNop()), nil)
+	d := NewDispatcher(db, hub, NewDeleter(ledger, time.Hour, zap.NewNop()), time.Millisecond, time.Second, wake, zap.NewNop())
+	d.TimeBucket = time.Millisecond
+	d.PrepareBatch = ledger.PrepareBatch
+	d.MaintenanceRecipients = hub.LocalDeliveryRecipients
+	return d, ledger
+}
+
+func putPipelineEvent(s *suite.Suite, d *Dispatcher, topic string, id uint64, due int64) []byte {
+	s.T().Helper()
+	msg := &storagepb.StoredMessage{Topic: topic, Payload: []byte("payload"), EnqueuedAtUnixMs: due - 1000, DelayMs: 1000}
+	value, err := proto.Marshal(msg)
+	s.Require().NoError(err)
+	key := utils.EventKey(utils.CalculateBucket(due, d.TimeBucket), utils.TopicHash(topic), id)
+	batch := d.db.NewBatch()
+	s.Require().NoError(batch.Set(key, value))
+	s.Require().NoError(batch.Commit(storage.Sync))
+	s.Require().NoError(batch.Close())
+	return key
+}
+
+func (s *SchedulerSuite) TestSlowPreparationDoesNotStarveAnotherTopicAndCancels() {
+	d, ledger := newPipelineTest(&s.Suite)
+	d.Limits.ValidationTimeout = time.Minute
+	ch := make(chan *pb.QueueMessage, 1)
+	d.hub.Register("slow", "a-slow", "workers", make(chan *pb.QueueMessage, 1))
+	d.hub.Register("fast", "b-fast", "workers", ch)
+	putPipelineEvent(&s.Suite, d, "a-slow", 1, time.Now().Add(-time.Second).UnixMilli())
+	putPipelineEvent(&s.Suite, d, "b-fast", 2, time.Now().Add(-time.Second).UnixMilli())
+	slowStarted := make(chan struct{})
+	var started atomic.Bool
+	d.PrepareBatch = func(ctx context.Context, items []raft.DeliveryPrepare) (map[string]*raft.DeliveryState, error) {
+		if string(items[0].Key[:8]) == string(utils.TopicLowerBound(utils.TopicHash("a-slow"))) {
+			if started.CompareAndSwap(false, true) {
+				close(slowStarted)
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return ledger.PrepareBatch(ctx, items)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { d.Run(ctx); close(done) }()
+	s.T().Cleanup(func() { cancel(); <-done })
+	select {
+	case <-slowStarted:
+	case <-time.After(time.Second):
+		s.Require().FailNow("slow job did not start")
+	}
+	select {
+	case msg := <-ch:
+		s.Require().Equal("b-fast", msg.Topic)
+	case <-time.After(time.Second):
+		s.Require().FailNow("slow preparation starved fast topic")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		s.Require().FailNow("preparation cancellation did not stop workers")
+	}
+}
+
+func (s *SchedulerSuite) TestFullQueueRetriesOtherInterestAndOldAttemptCannotEraseRetry() {
+	d, _ := newPipelineTest(&s.Suite)
+	full, other := make(chan *pb.QueueMessage, 1), make(chan *pb.QueueMessage, 1)
+	full <- &pb.QueueMessage{}
+	d.hub.Register("a", "orders", "a", full)
+	d.hub.Register("b", "orders", "b", other)
+	key := putPipelineEvent(&s.Suite, d, "orders", 1, time.Now().Add(-time.Second).UnixMilli())
+	s.Require().Equal(1, d.dispatchAll())
+	firstB := <-other
+	<-full
+	s.Require().Equal(1, d.dispatchAll(), "one recipient's in-flight record must not suppress a full recipient")
+	firstA := <-full
+	d.hub.ExpireInFlight(time.Now().Add(time.Hour))
+	s.Require().Equal(1, d.dispatchAll())
+	retryA, retryB := <-full, <-other
+	d.hub.RejectQueuedAttempt("a", firstA)
+	d.hub.RejectQueuedAttempt("b", firstB)
+	s.Require().True(d.hub.CanSend("a", retryA))
+	s.Require().True(d.hub.CanSend("b", retryB))
+	s.Require().False(d.hub.AcknowledgeSent("a", key), "a queued attempt cannot authorize an ACK")
+	s.Require().True(d.hub.BeginSend("a", retryA))
+	s.Require().True(d.hub.AcknowledgeSent("a", key))
+}
+
+func (s *SchedulerSuite) TestCompletionQueuesDeduplicateBoundAndRetainFailedBatches() {
+	d, _ := newPipelineTest(&s.Suite)
+	d.deleter.AcknowledgeBatch = func([]raft.DeliveryAck) error { return errors.New("no quorum") }
+	for i := 0; i < MaxPendingCompletions; i++ {
+		key := utils.EventKey(1, 2, uint64(i))
+		s.Require().True(d.deleter.TryMarkAcknowledged(key, "g:a"))
+		s.Require().True(d.deleter.TryMarkAcknowledged(key, "g:a"))
+	}
+	s.Require().Len(d.deleter.acks, MaxPendingCompletions)
+	s.Require().False(d.deleter.TryMarkAcknowledged(utils.EventKey(1, 2, MaxPendingCompletions), "g:a"))
+	d.deleter.flush()
+	s.Require().Len(d.deleter.acks, MaxPendingCompletions)
+	d.deleter.AcknowledgeBatch = func([]raft.DeliveryAck) error { return nil }
+	d.deleter.flush()
+	s.Require().Empty(d.deleter.acks)
+	s.Require().Empty(d.deleter.ackKeys)
+}
+
+type observedIteratorDB struct {
+	storage.DB
+	open atomic.Int32
+}
+
+type observedIterator struct {
+	storage.Iterator
+	owner *observedIteratorDB
+}
+
+func (db *observedIteratorDB) NewIter(opts *storage.IterOptions) (storage.Iterator, error) {
+	iter, err := db.DB.NewIter(opts)
+	if err != nil {
+		return nil, err
+	}
+	db.open.Add(1)
+	return &observedIterator{iter, db}, nil
+}
+
+func (iter *observedIterator) Close() error { iter.owner.open.Add(-1); return iter.Iterator.Close() }
+
+func (s *SchedulerSuite) TestScanClosesSnapshotBeforePreparationAndBatchUsesOneProposal() {
+	d, ledger := newPipelineTest(&s.Suite)
+	observed := &observedIteratorDB{DB: d.db}
+	d.db = observed
+	d.hub.Register("local", "orders", "workers", make(chan *pb.QueueMessage, 64))
+	d.Limits.WorkTime = time.Hour
+	for id := uint64(1); id <= 64; id++ {
+		putPipelineEvent(&s.Suite, d, "orders", id, time.Now().Add(-time.Second).UnixMilli())
+	}
+	var proposals int
+	ledger.ProposeContext = func(ctx context.Context, cmd []byte) (statemachine.Result, error) {
+		s.Require().Zero(observed.open.Load(), "no snapshot can span a Raft wait")
+		proposals++
+		return ledger.apply(cmd)
+	}
+	s.Require().Equal(64, d.dispatchAll())
+	s.Require().Equal(1, proposals)
+	d.hub.ExpireInFlight(time.Now().Add(time.Hour))
+	for i := 0; i < 64; i++ {
+		<-d.hub.byID["local"].Ch
+	}
+	s.Require().Equal(64, d.dispatchAll())
+	s.Require().Equal(1, proposals, "existing manifests require no preparation proposal")
+}
+
+func (s *SchedulerSuite) TestStalledACKsHaveBoundedTrackingEvenWithFastSender() {
+	d, _ := newPipelineTest(&s.Suite)
+	ch := make(chan *pb.QueueMessage, 1)
+	d.hub.Register("local", "orders", "workers", ch)
+	for id := uint64(0); id < 1024; id++ {
+		key := utils.EventKey(1, 2, id)
+		s.Require().NotEmpty(d.hub.DispatchToTopic("orders", &pb.QueueMessage{}, key))
+		<-ch
+	}
+	s.Require().Empty(d.hub.DispatchToTopic("orders", &pb.QueueMessage{}, utils.EventKey(1, 2, 1024)))
+	s.Require().Len(d.hub.deliveryRecords["local"], 1024)
+	d.hub.ExpireInFlight(time.Now().Add(time.Hour))
+	s.Require().Empty(d.hub.deliveryRecords["local"])
+	s.Require().NotEmpty(d.hub.DispatchToTopic("orders", &pb.QueueMessage{}, utils.EventKey(1, 2, 1024)))
 }

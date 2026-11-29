@@ -3,6 +3,7 @@ package dispatcher
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -18,11 +19,11 @@ import (
 
 	"github.com/futureq-io/futureq/internal/config"
 	raft "github.com/futureq-io/futureq/internal/raft/event"
+	"github.com/futureq-io/futureq/internal/repository"
 	"github.com/futureq-io/futureq/internal/storage"
 	"github.com/futureq-io/futureq/pkg/utils"
 	pb "github.com/futureq-io/protocol/proto/go"
 	storagepb "github.com/futureq-io/protocol/proto/go/storage"
-	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
@@ -36,13 +37,14 @@ func TestPreloadSuite(t *testing.T) {
 	suite.Run(t, new(PreloadSuite))
 }
 
-func newPreloadTest(t *testing.T, engine string) (*Dispatcher, *DeliveryLedger) {
-	t.Helper()
-	d, ledger := newPipelineTest(t)
+func newPreloadTest(s *suite.Suite, engine string) (*Dispatcher, *DeliveryLedger) {
+	require := s.Require()
+	s.T().Helper()
+	d, ledger := newPipelineTest(s)
 	if engine == "bolt" {
-		db, err := storage.NewBoltDB(config.Bolt{File: filepath.Join(t.TempDir(), "events.db")})
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		db, err := storage.NewBoltDB(config.Bolt{File: filepath.Join(s.T().TempDir(), "events.db")})
+		require.NoError(err)
+		s.T().Cleanup(func() { require.NoError(db.Close()) })
 		d.db = db
 		ledger = NewDeliveryLedger(db, d.hub.LocalDeliveryRecipients, NewDirectDeleteBackend(db, zap.NewNop()), nil)
 		d.deleter = NewDeleter(ledger, time.Hour, zap.NewNop())
@@ -58,17 +60,17 @@ func (s *PreloadSuite) TestPreloadBoundsExactHorizonAndDeduplication() {
 		s.Run(engine, func() {
 			require := s.Require()
 
-			d, _ := newPreloadTest(s.T(), engine)
+			d, _ := newPreloadTest(&s.Suite, engine)
 			d.PreloadMaxMessages = 3
 			d.TimeBucket = time.Hour
 			d.hub.Register("a", "a", "workers", make(chan *pb.QueueMessage, 8))
 			d.hub.Register("b", "b", "workers", make(chan *pb.QueueMessage, 8))
 			now := time.Now().UnixMilli()
-			first := putPipelineEvent(s.T(), d, "a", 1, now+2000)
-			putPipelineEvent(s.T(), d, "a", 2, now+4000)
-			putPipelineEvent(s.T(), d, "a", 3, now+10001) // same bucket, outside exact horizon
-			putPipelineEvent(s.T(), d, "b", 4, now+3000)
-			putPipelineEvent(s.T(), d, "b", 5, now+5000)
+			first := putPipelineEvent(&s.Suite, d, "a", 1, now+2000)
+			putPipelineEvent(&s.Suite, d, "a", 2, now+4000)
+			putPipelineEvent(&s.Suite, d, "a", 3, now+10001) // same bucket, outside exact horizon
+			putPipelineEvent(&s.Suite, d, "b", 4, now+3000)
+			putPipelineEvent(&s.Suite, d, "b", 5, now+5000)
 			for range 3 {
 				require.Empty(d.collectScheduledTopic("a", now).items)
 			}
@@ -90,14 +92,14 @@ func (s *PreloadSuite) TestPreloadBoundsExactHorizonAndDeduplication() {
 func (s *PreloadSuite) TestPreloadCachedCollectionAvoidsDueIteratorAndStillChecksActualTime() {
 	require := s.Require()
 
-	d, _ := newPreloadTest(s.T(), "pebble")
+	d, _ := newPreloadTest(&s.Suite, "pebble")
 	ch := make(chan *pb.QueueMessage, 4)
 	d.hub.Register("local", "orders", "workers", ch)
 	now := time.Now().UnixMilli()
-	key := putPipelineEvent(s.T(), d, "orders", 1, now+5000)
+	key := putPipelineEvent(&s.Suite, d, "orders", 1, now+5000)
 	require.Zero(d.dispatchAll())
 	require.Equal(1, d.preloadCount)
-	d.db = scanStartupDB{DB: d.db, beforeNewIter: func() { s.T().Fatal("cached due candidates must not need a range scan") }}
+	d.db = scanStartupDB{DB: d.db, beforeNewIter: func() { s.Require().FailNow("cached due candidates must not need a range scan") }}
 	chunk := d.collectScheduledTopic("orders", now+5000)
 	require.Len(chunk.items, 1)
 	require.Equal(key, chunk.items[0].Key)
@@ -111,12 +113,12 @@ func (s *PreloadSuite) TestPreloadFullBufferDoesNotHideNewOverdueArrivals() {
 		s.Run(engine, func() {
 			require := s.Require()
 
-			d, _ := newPreloadTest(s.T(), engine)
+			d, _ := newPreloadTest(&s.Suite, engine)
 			d.PreloadMaxMessages = 1
 			d.interval = 10 * time.Millisecond
 			ch := make(chan *pb.QueueMessage, 4)
 			d.hub.Register("local", "orders", "workers", ch)
-			putPipelineEvent(s.T(), d, "orders", 1, time.Now().Add(5*time.Second).UnixMilli())
+			putPipelineEvent(&s.Suite, d, "orders", 1, time.Now().Add(5*time.Second).UnixMilli())
 			require.Zero(d.dispatchAll())
 			require.Equal(1, d.preloadCount)
 			ctx, cancel := context.WithCancel(context.Background())
@@ -124,12 +126,12 @@ func (s *PreloadSuite) TestPreloadFullBufferDoesNotHideNewOverdueArrivals() {
 			go func() { d.Run(ctx); close(done) }()
 			s.T().Cleanup(func() { cancel(); <-done })
 			// Deliberately omit a producer wake: the periodic live scan must find it.
-			late := putPipelineEvent(s.T(), d, "orders", 2, time.Now().Add(-time.Minute).UnixMilli())
+			late := putPipelineEvent(&s.Suite, d, "orders", 2, time.Now().Add(-time.Minute).UnixMilli())
 			select {
 			case msg := <-ch:
 				require.Equal(late, msg.DeliveryTag)
 			case <-time.After(time.Second):
-				s.T().Fatal("a full future buffer hid an un-preloaded overdue message")
+				s.Require().FailNow("a full future buffer hid an un-preloaded overdue message")
 			}
 		})
 	}
@@ -138,13 +140,13 @@ func (s *PreloadSuite) TestPreloadFullBufferDoesNotHideNewOverdueArrivals() {
 func (s *PreloadSuite) TestPreloadAlternatesLiveScansAndRetriesFailures() {
 	require := s.Require()
 
-	d, ledger := newPreloadTest(s.T(), "pebble")
+	d, ledger := newPreloadTest(&s.Suite, "pebble")
 	d.Limits.Candidates = 1
 	ch := make(chan *pb.QueueMessage, 8)
 	d.hub.Register("local", "orders", "workers", ch)
 	due := time.Now().Add(40 * time.Millisecond).UnixMilli()
-	first := putPipelineEvent(s.T(), d, "orders", 1, due)
-	putPipelineEvent(s.T(), d, "orders", 2, due)
+	first := putPipelineEvent(&s.Suite, d, "orders", 1, due)
+	putPipelineEvent(&s.Suite, d, "orders", 2, due)
 	require.Zero(d.dispatchAll())
 	time.Sleep(time.Until(time.UnixMilli(due)))
 	d.PrepareBatch = func(context.Context, []raft.DeliveryPrepare) (map[string]*raft.DeliveryState, error) {
@@ -152,7 +154,7 @@ func (s *PreloadSuite) TestPreloadAlternatesLiveScansAndRetriesFailures() {
 	}
 	require.Zero(d.dispatchAll()) // pops a candidate whose preparation fails
 	d.PrepareBatch = ledger.PrepareBatch
-	late := putPipelineEvent(s.T(), d, "orders", 3, due-60000)
+	late := putPipelineEvent(&s.Suite, d, "orders", 3, due-60000)
 	seen := make(map[string]bool)
 	for range 12 {
 		d.dispatchAll()
@@ -168,12 +170,12 @@ func (s *PreloadSuite) TestPreloadAlternatesLiveScansAndRetriesFailures() {
 func (s *PreloadSuite) TestPreloadTimerWakesBeforePollAndDoesNotPrepareEarly() {
 	require := s.Require()
 
-	d, ledger := newPreloadTest(s.T(), "pebble")
+	d, ledger := newPreloadTest(&s.Suite, "pebble")
 	d.interval = 2 * time.Second
 	ch := make(chan *pb.QueueMessage, 4)
 	d.hub.Register("local", "orders", "workers", ch)
 	due := time.Now().Add(100 * time.Millisecond).UnixMilli()
-	key := putPipelineEvent(s.T(), d, "orders", 1, due)
+	key := putPipelineEvent(&s.Suite, d, "orders", 1, due)
 	var early atomic.Bool
 	d.PrepareBatch = func(ctx context.Context, items []raft.DeliveryPrepare) (map[string]*raft.DeliveryState, error) {
 		if time.Now().UnixMilli() < due {
@@ -191,7 +193,7 @@ func (s *PreloadSuite) TestPreloadTimerWakesBeforePollAndDoesNotPrepareEarly() {
 		require.GreaterOrEqual(time.Now().UnixMilli(), due)
 		require.False(early.Load())
 	case <-time.After(750 * time.Millisecond):
-		s.T().Fatal("preloaded candidate waited for the 2-second poll instead of its due timer")
+		s.Require().FailNow("preloaded candidate waited for the 2-second poll instead of its due timer")
 	}
 }
 
@@ -200,11 +202,11 @@ func (s *PreloadSuite) TestPreloadRevalidatesPayloadAndRecipientsAtDelivery() {
 		s.Run(fault, func() {
 			require := s.Require()
 
-			d, _ := newPreloadTest(s.T(), "pebble")
+			d, _ := newPreloadTest(&s.Suite, "pebble")
 			ch, added := make(chan *pb.QueueMessage, 4), make(chan *pb.QueueMessage, 4)
 			d.hub.Register("local", "orders", "", ch)
 			due := time.Now().Add(40 * time.Millisecond).UnixMilli()
-			key := putPipelineEvent(s.T(), d, "orders", 1, due)
+			key := putPipelineEvent(&s.Suite, d, "orders", 1, due)
 			if fault == "expired" {
 				value, closer, err := d.db.Get(key)
 				require.NoError(err)
@@ -258,7 +260,7 @@ func (s *PreloadSuite) TestPreloadCannotBypassPostPreparationBarrier() {
 		s.Run(fault, func() {
 			require := s.Require()
 
-			d, ledger := newPreloadTest(s.T(), "pebble")
+			d, ledger := newPreloadTest(&s.Suite, "pebble")
 			epoch, active := uint64(9), true
 			d.hub.SetDeliveryFence(func() (uint64, bool) { return epoch, active }, time.Second)
 			ch := make(chan *pb.QueueMessage, 1)
@@ -272,7 +274,7 @@ func (s *PreloadSuite) TestPreloadCannotBypassPostPreparationBarrier() {
 				return nil
 			}
 			due := time.Now().Add(40 * time.Millisecond).UnixMilli()
-			putPipelineEvent(s.T(), d, "orders", 1, due)
+			putPipelineEvent(&s.Suite, d, "orders", 1, due)
 			require.Zero(d.dispatchAll())
 			require.Equal(1, d.preloadCount)
 			d.PrepareBatch = func(ctx context.Context, items []raft.DeliveryPrepare) (map[string]*raft.DeliveryState, error) {
@@ -299,7 +301,7 @@ func (s *PreloadSuite) TestPreloadCannotBypassPostPreparationBarrier() {
 func (s *PreloadSuite) TestPreloadPartialDrainBoundsRetainedCapacityAcrossTopics() {
 	require := s.Require()
 
-	d, _ := newPreloadTest(s.T(), "pebble")
+	d, _ := newPreloadTest(&s.Suite, "pebble")
 	d.PreloadMaxMessages, d.PreloadLookahead = 128, time.Minute
 	d.preloads = make(map[string]*topicPreload)
 	const topics = 64
@@ -374,7 +376,7 @@ func (s *PreloadSuite) TestPreloadPartialDrainBoundsRetainedCapacityAcrossTopics
 func (s *PreloadSuite) TestPreloadFailedRenewalDoesNotSpinOnOverdueTimer() {
 	require := s.Require()
 
-	d, _ := newPreloadTest(s.T(), "pebble")
+	d, _ := newPreloadTest(&s.Suite, "pebble")
 	d.interval = time.Second
 	d.Limits.WorkTime = time.Millisecond
 	d.Limits.ValidationTimeout = time.Second
@@ -385,7 +387,7 @@ func (s *PreloadSuite) TestPreloadFailedRenewalDoesNotSpinOnOverdueTimer() {
 		d.hub.GrantDeliveryPermit(epoch, time.Now())
 		return nil
 	}
-	putPipelineEvent(s.T(), d, "orders", 1, time.Now().Add(25*time.Millisecond).UnixMilli())
+	putPipelineEvent(&s.Suite, d, "orders", 1, time.Now().Add(25*time.Millisecond).UnixMilli())
 	require.Zero(d.dispatchAll())
 	require.Equal(1, d.preloadCount)
 	// Drain the registration wake so only the due timer could trigger a retry.
@@ -407,7 +409,7 @@ func (s *PreloadSuite) TestPreloadFailedRenewalDoesNotSpinOnOverdueTimer() {
 func (s *PreloadSuite) TestPreloadRaftReplicasPreserveOwnershipAndFanout() {
 	require := s.Require()
 
-	c := newReplicaTestCluster(s.T())
+	c := newReplicaTestCluster(&s.Suite)
 	first := c.subscribe(1, "first", "workers")
 	second := c.subscribe(2, "second", "workers")
 	universal := c.subscribe(3, "universal", "")
@@ -470,11 +472,11 @@ func (s *PreloadSuite) TestFullMessageCacheAvoidsFinalPayloadReadAndOwnsBytes() 
 		s.Run(engine, func() {
 			require := s.Require()
 
-			d, ledger := newPreloadTest(s.T(), engine)
+			d, ledger := newPreloadTest(&s.Suite, engine)
 			ch := make(chan *pb.QueueMessage, 1)
 			d.hub.Register("local", "orders", "workers", ch)
 			now := time.Now().UnixMilli()
-			key := putPipelineEvent(s.T(), d, "orders", 1, now-1000)
+			key := putPipelineEvent(&s.Suite, d, "orders", 1, now-1000)
 			observed := &payloadReadDB{DB: d.db}
 			d.db = observed
 			ledger.db = observed
@@ -495,13 +497,13 @@ func (s *PreloadSuite) TestFullMessageCacheAvoidsFinalPayloadReadAndOwnsBytes() 
 func (s *PreloadSuite) TestSlowDiscoveryCannotBlockCachedDeadline() {
 	require := s.Require()
 
-	d, _ := newPreloadTest(s.T(), "pebble")
+	d, _ := newPreloadTest(&s.Suite, "pebble")
 	d.interval = time.Second
 	slow := make(chan *pb.QueueMessage, 1)
 	fast := make(chan *pb.QueueMessage, 1)
 	d.hub.Register("fast", "b-fast", "workers", fast)
 	due := time.Now().Add(120 * time.Millisecond).UnixMilli()
-	putPipelineEvent(s.T(), d, "b-fast", 1, due)
+	putPipelineEvent(&s.Suite, d, "b-fast", 1, due)
 	require.Zero(d.dispatchAll())
 	require.Equal(1, d.preloadCount)
 	d.hub.Register("slow", "a-slow", "workers", slow)
@@ -518,13 +520,13 @@ func (s *PreloadSuite) TestSlowDiscoveryCannotBlockCachedDeadline() {
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
-		s.T().Fatal("slow scan did not enter")
+		s.Require().FailNow("slow scan did not enter")
 	}
 	select {
 	case msg := <-fast:
 		require.Equal("b-fast", msg.Topic)
 	case <-time.After(700 * time.Millisecond):
-		s.T().Fatal("blocked storage scan delayed cached deadline")
+		s.Require().FailNow("blocked storage scan delayed cached deadline")
 	}
 }
 
@@ -544,11 +546,11 @@ func (db blockingTopicDB) NewIter(opts *storage.IterOptions) (storage.Iterator, 
 func (s *PreloadSuite) TestPoppedHeapSlotsReleasePayloadReferences() {
 	require := s.Require()
 
-	d, _ := newPreloadTest(s.T(), "pebble")
+	d, _ := newPreloadTest(&s.Suite, "pebble")
 	ch := make(chan *pb.QueueMessage, 1)
 	d.hub.Register("local", "orders", "workers", ch)
 	now := time.Now().UnixMilli()
-	putPipelineEvent(s.T(), d, "orders", 1, now+1000)
+	putPipelineEvent(&s.Suite, d, "orders", 1, now+1000)
 	require.Empty(d.collectScheduledTopic("orders", now).items)
 	p := d.preloads["orders"]
 	backing := p.items[:cap(p.items)]
@@ -567,7 +569,7 @@ func (s *PreloadSuite) TestZeroPreloadSettingsKeepBoundedDueDelivery() {
 		s.Run(setting, func() {
 			require := s.Require()
 
-			d, _ := newPreloadTest(s.T(), "pebble")
+			d, _ := newPreloadTest(&s.Suite, "pebble")
 			if setting == "count" {
 				d.PreloadMaxMessages = 0
 			} else {
@@ -575,7 +577,7 @@ func (s *PreloadSuite) TestZeroPreloadSettingsKeepBoundedDueDelivery() {
 			}
 			ch := make(chan *pb.QueueMessage, 1)
 			d.hub.Register("local", "orders", "workers", ch)
-			putPipelineEvent(s.T(), d, "orders", 1, time.Now().Add(-time.Second).UnixMilli())
+			putPipelineEvent(&s.Suite, d, "orders", 1, time.Now().Add(-time.Second).UnixMilli())
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan struct{})
 			go func() { d.Run(ctx); close(done) }()
@@ -584,7 +586,7 @@ func (s *PreloadSuite) TestZeroPreloadSettingsKeepBoundedDueDelivery() {
 			case <-time.After(time.Second):
 				cancel()
 				<-done
-				s.T().Fatal("zero future settings disabled due delivery")
+				s.Require().FailNow("zero future settings disabled due delivery")
 			}
 			cancel()
 			<-done
@@ -597,11 +599,11 @@ func (s *PreloadSuite) TestZeroPreloadSettingsKeepBoundedDueDelivery() {
 func (s *PreloadSuite) TestCachedWorkerUsesCommittedRecipientACKsAfterPreparation() {
 	require := s.Require()
 
-	d, ledger := newPreloadTest(s.T(), "pebble")
+	d, ledger := newPreloadTest(&s.Suite, "pebble")
 	first, second := make(chan *pb.QueueMessage, 2), make(chan *pb.QueueMessage, 2)
 	d.hub.Register("a", "orders", "a", first)
 	d.hub.Register("b", "orders", "b", second)
-	key := putPipelineEvent(s.T(), d, "orders", 1, time.Now().Add(-time.Second).UnixMilli())
+	key := putPipelineEvent(&s.Suite, d, "orders", 1, time.Now().Add(-time.Second).UnixMilli())
 	chunk := d.collectScheduledTopic("orders", time.Now().UnixMilli())
 	states, err := d.prepareChunk(context.Background(), chunk)
 	require.NoError(err)
@@ -614,10 +616,10 @@ func (s *PreloadSuite) TestCachedWorkerUsesCommittedRecipientACKsAfterPreparatio
 func (s *PreloadSuite) TestRemovedGenerationRejectsOldCachedDelivery() {
 	require := s.Require()
 
-	d, _ := newPreloadTest(s.T(), "pebble")
+	d, _ := newPreloadTest(&s.Suite, "pebble")
 	ch := make(chan *pb.QueueMessage, 1)
 	d.hub.Register("local", "orders", "workers", ch)
-	putPipelineEvent(s.T(), d, "orders", 1, time.Now().Add(-time.Second).UnixMilli())
+	putPipelineEvent(&s.Suite, d, "orders", 1, time.Now().Add(-time.Second).UnixMilli())
 	chunk := d.collectScheduledTopic("orders", time.Now().UnixMilli())
 	states, err := d.prepareChunk(context.Background(), chunk)
 	require.NoError(err)
@@ -632,7 +634,7 @@ func (s *PreloadSuite) TestRemovedGenerationRejectsOldCachedDelivery() {
 func (s *PreloadSuite) TestAsyncRaftCachePreservesFollowerFanout() {
 	require := s.Require()
 
-	c := newReplicaTestCluster(s.T())
+	c := newReplicaTestCluster(&s.Suite)
 	first := c.subscribe(1, "first", "workers")
 	second := c.subscribe(2, "second", "workers")
 	universal := c.subscribe(3, "universal", "")
@@ -664,7 +666,7 @@ func (s *PreloadSuite) TestAsyncRaftCachePreservesFollowerFanout() {
 			require.Equal([]byte("cached-raft"), msg.Payload)
 			return msg
 		case <-time.After(3 * time.Second):
-			s.T().Fatal("replica did not deliver cached message")
+			s.Require().FailNow("replica did not deliver cached message")
 			return nil
 		}
 	}
@@ -677,10 +679,10 @@ func (s *PreloadSuite) TestAsyncRaftCachePreservesFollowerFanout() {
 func (s *PreloadSuite) TestDiscoveryRejectsResultCapturedBeforeCommittedDelete() {
 	require := s.Require()
 
-	d, _ := newPreloadTest(s.T(), "pebble")
+	d, _ := newPreloadTest(&s.Suite, "pebble")
 	ch := make(chan *pb.QueueMessage, 1)
 	d.hub.Register("local", "orders", "workers", ch)
-	key := putPipelineEvent(s.T(), d, "orders", 1, time.Now().Add(-time.Second).UnixMilli())
+	key := putPipelineEvent(&s.Suite, d, "orders", 1, time.Now().Add(-time.Second).UnixMilli())
 	scanned := d.collectTopic("orders", time.Now().UnixMilli())
 	require.Len(scanned.items, 1)
 	batch := d.db.NewBatch()
@@ -703,11 +705,11 @@ func (s *PreloadSuite) TestDiscoveryRejectsResultCapturedBeforeCommittedDelete()
 func (s *PreloadSuite) TestAsyncOldPreparationCannotReviveReplacedSubscription() {
 	require := s.Require()
 
-	d, ledger := newPreloadTest(s.T(), "pebble")
+	d, ledger := newPreloadTest(&s.Suite, "pebble")
 	d.interval = time.Millisecond
 	old, newQueue := make(chan *pb.QueueMessage, 1), make(chan *pb.QueueMessage, 1)
 	d.hub.Register("old", "orders", "workers", old)
-	putPipelineEvent(s.T(), d, "orders", 1, time.Now().Add(-time.Second).UnixMilli())
+	putPipelineEvent(&s.Suite, d, "orders", 1, time.Now().Add(-time.Second).UnixMilli())
 	entered, release := make(chan struct{}), make(chan struct{})
 	var first atomic.Bool
 	d.PrepareBatch = func(ctx context.Context, items []raft.DeliveryPrepare) (map[string]*raft.DeliveryState, error) {
@@ -728,7 +730,7 @@ func (s *PreloadSuite) TestAsyncOldPreparationCannotReviveReplacedSubscription()
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
-		s.T().Fatal("preparation did not start")
+		s.Require().FailNow("preparation did not start")
 	}
 	d.hub.Unregister("old")
 	d.hub.Register("new", "orders", "workers", newQueue)
@@ -737,7 +739,7 @@ func (s *PreloadSuite) TestAsyncOldPreparationCannotReviveReplacedSubscription()
 	case msg := <-newQueue:
 		require.Equal([]byte("payload"), msg.Payload)
 	case <-time.After(time.Second):
-		s.T().Fatal("replacement subscription was lost behind stale job")
+		s.Require().FailNow("replacement subscription was lost behind stale job")
 	}
 	require.Empty(old, "old job cannot enqueue into an unsubscribed generation")
 }
@@ -753,7 +755,7 @@ func (s *PreloadSuite) TestFullMessageCacheSizing() {
 		s.Run(stringSize(size), func() {
 			require := s.Require()
 
-			d, _ := newPreloadTest(s.T(), "pebble")
+			d, _ := newPreloadTest(&s.Suite, "pebble")
 			d.PreloadMaxMessages = 512
 			d.PreloadLookahead = time.Minute
 			d.hub.Register("local", "orders", "workers", make(chan *pb.QueueMessage, 1))
@@ -794,6 +796,7 @@ func (s *PreloadSuite) TestFullMessageCacheSizing() {
 		})
 	}
 }
+
 func stringSize(n int) string {
 	if n == 1024 {
 		return "1KiB"
@@ -883,5 +886,182 @@ func BenchmarkDueCandidateCollection(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func (s *PreloadSuite) TestImmutableCachedPayloadSurvivesOtherCommits() {
+	for _, engine := range []string{"pebble", "bolt"} {
+		s.Run(engine, func() {
+			d, ledger := newPreloadTest(&s.Suite, engine)
+			ch := make(chan *pb.QueueMessage, 1)
+			d.hub.Register("local", "orders", "workers", ch)
+			now := time.Now().UnixMilli()
+			key := putPipelineEvent(&s.Suite, d, "orders", 1, now-1000)
+			chunk := d.collectScheduledTopic("orders", now)
+			// New publications and identical replay never require reloading an
+			// already discovered immutable payload, including through wrappers.
+			for id := uint64(2); id < 100; id++ {
+				putPipelineEvent(&s.Suite, d, "unrelated", id, now-1000)
+			}
+			s.Require().Equal(key, putPipelineEvent(&s.Suite, d, "orders", 1, now-1000))
+			observed := &payloadReadDB{DB: d.db}
+			d.db, ledger.db = observed, observed
+			states, err := d.prepareChunk(context.Background(), chunk)
+			s.Require().NoError(err)
+			s.Require().EqualValues(1, observed.payloadReads.Load(), "only the ledger's initial existence check reads the payload")
+			observed.payloadReads.Store(0)
+			s.Require().Equal(1, d.deliverChunk(chunk, states))
+			s.Require().Zero(observed.payloadReads.Load())
+			s.Require().Equal([]byte("payload"), (<-ch).Payload)
+		})
+	}
+}
+
+func (s *PreloadSuite) TestImmutableCacheRejectsTerminalDeletion() {
+	for _, engine := range []string{"pebble", "bolt"} {
+		for _, stage := range []string{"before-preparation", "after-preparation"} {
+			for _, completion := range []string{"final-ack", "ttl-cleanup"} {
+				s.Run(engine+"/"+stage+"/"+completion, func() {
+					d, ledger := newPreloadTest(&s.Suite, engine)
+					ch := make(chan *pb.QueueMessage, 1)
+					d.hub.Register("local", "orders", "workers", ch)
+					now := time.Now().UnixMilli()
+					key := putPipelineEvent(&s.Suite, d, "orders", 1, now-1000)
+					// Commit the receipt before discovery, as publication does.
+					_, err := ledger.PrepareBatch(context.Background(), []raft.DeliveryPrepare{{Key: key, Epoch: d.hub.InterestView("orders").Epoch, Recipients: []string{"g:workers"}}})
+					s.Require().NoError(err)
+					chunk := d.collectScheduledTopic("orders", now)
+					s.Require().Len(chunk.items, 1)
+					var states map[string]*raft.DeliveryState
+					if stage == "after-preparation" {
+						states, err = d.prepareChunk(context.Background(), chunk)
+						s.Require().NoError(err)
+					}
+					if completion == "final-ack" {
+						s.Require().NoError(ledger.Acknowledge([]raft.DeliveryAck{{Key: key, Recipient: "g:workers"}}))
+					} else {
+						s.Require().NoError(ledger.DeleteKeys([][]byte{key}))
+					}
+					if stage == "before-preparation" {
+						states, err = d.prepareChunk(context.Background(), chunk)
+						s.Require().NoError(err)
+						s.Require().Nil(states[string(key)])
+					}
+					s.Require().Zero(d.deliverChunk(chunk, states))
+					s.Require().Empty(ch)
+				})
+			}
+		}
+	}
+}
+
+func (s *PreloadSuite) TestImmutableCacheUsesRestoredReceipt() {
+	for _, engine := range []string{"pebble", "bolt"} {
+		for _, restore := range []string{"removed", "partial-ack"} {
+			s.Run(engine+"/"+restore, func() {
+				d, ledger := newPreloadTest(&s.Suite, engine)
+				first, second := make(chan *pb.QueueMessage, 1), make(chan *pb.QueueMessage, 1)
+				d.hub.Register("a", "orders", "a", first)
+				d.hub.Register("b", "orders", "b", second)
+				now := time.Now().UnixMilli()
+				key := putPipelineEvent(&s.Suite, d, "orders", 1, now-1000)
+				chunk := d.collectScheduledTopic("orders", now)
+				states, err := d.prepareChunk(context.Background(), chunk)
+				s.Require().NoError(err)
+				var stream bytes.Buffer
+				if restore == "partial-ack" {
+					value, closer, err := d.db.Get(key)
+					s.Require().NoError(err)
+					value = bytes.Clone(value)
+					s.Require().NoError(closer.Close())
+					s.Require().NoError(ledger.Acknowledge([]raft.DeliveryAck{{Key: key, Recipient: "g:a"}}))
+					receipt, closer, err := d.db.Get(raft.DeliveryStateKey(key))
+					s.Require().NoError(err)
+					receipt = bytes.Clone(receipt)
+					s.Require().NoError(closer.Close())
+					for _, record := range []struct{ key, value []byte }{{key, value}, {raft.DeliveryStateKey(key), receipt}} {
+						s.Require().NoError(binary.Write(&stream, binary.LittleEndian, uint32(len(record.key))))
+						stream.Write(record.key)
+						s.Require().NoError(binary.Write(&stream, binary.LittleEndian, uint32(len(record.value))))
+						stream.Write(record.value)
+					}
+				}
+				repo, err := repository.NewEventRepository(d.db, zap.NewNop(), d.TimeBucket)
+				s.Require().NoError(err)
+				sm := raft.NewEventStateMachineFactory(d.db, repo, nil, zap.NewNop())(1, 1)
+				s.Require().NoError(sm.RecoverFromSnapshot(&stream, make(chan struct{})))
+				if restore == "removed" {
+					s.Require().Zero(d.deliverChunk(chunk, states))
+					s.Require().Empty(second)
+				} else {
+					s.Require().Equal(1, d.deliverChunk(chunk, states))
+					s.Require().Equal([]byte("payload"), (<-second).Payload)
+				}
+				s.Require().Empty(first)
+			})
+		}
+	}
+}
+
+func (s *PreloadSuite) TestImmutableCacheChecksElapsedTTL() {
+	for _, engine := range []string{"pebble", "bolt"} {
+		for _, stage := range []string{"preparation", "delivery"} {
+			s.Run(engine+"/"+stage, func() {
+				d, _ := newPreloadTest(&s.Suite, engine)
+				ch := make(chan *pb.QueueMessage, 1)
+				d.hub.Register("local", "orders", "workers", ch)
+				now := time.Now().UnixMilli()
+				key := utils.EventKey(utils.CalculateBucket(now, d.TimeBucket), utils.TopicHash("orders"), 1)
+				value, err := proto.Marshal(&storagepb.StoredMessage{Topic: "orders", Payload: []byte("payload"), EnqueuedAtUnixMs: now, TtlMs: 200})
+				s.Require().NoError(err)
+				batch := d.db.NewBatch()
+				s.Require().NoError(batch.Set(key, value))
+				s.Require().NoError(batch.Commit(storage.Sync))
+				s.Require().NoError(batch.Close())
+				chunk := d.collectScheduledTopic("orders", now)
+				s.Require().Len(chunk.items, 1)
+				var states map[string]*raft.DeliveryState
+				if stage == "delivery" {
+					states, err = d.prepareChunk(context.Background(), chunk)
+					s.Require().NoError(err)
+				}
+				time.Sleep(time.Until(time.UnixMilli(now + 201)))
+				if stage == "preparation" {
+					states, err = d.prepareChunk(context.Background(), chunk)
+					s.Require().NoError(err)
+					s.Require().Empty(states)
+				}
+				s.Require().Zero(d.deliverChunk(chunk, states))
+				s.Require().Empty(ch)
+			})
+		}
+	}
+}
+
+func (s *PreloadSuite) TestImmutableCacheLoadsMissingPayload() {
+	for _, engine := range []string{"pebble", "bolt"} {
+		for _, stage := range []string{"preparation", "delivery"} {
+			s.Run(engine+"/"+stage, func() {
+				d, _ := newPreloadTest(&s.Suite, engine)
+				ch := make(chan *pb.QueueMessage, 1)
+				d.hub.Register("local", "orders", "workers", ch)
+				now := time.Now().UnixMilli()
+				key := putPipelineEvent(&s.Suite, d, "orders", 1, now-1000)
+				chunk := d.collectScheduledTopic("orders", now)
+				if stage == "preparation" {
+					delete(chunk.payloads, string(key))
+				}
+				observed := &payloadReadDB{DB: d.db}
+				d.db = observed
+				states, err := d.prepareChunk(context.Background(), chunk)
+				s.Require().NoError(err)
+				if stage == "delivery" {
+					delete(chunk.payloads, string(key))
+				}
+				s.Require().Equal(1, d.deliverChunk(chunk, states))
+				s.Require().EqualValues(1, observed.payloadReads.Load(), "only the cache miss requires a dispatcher payload read")
+				s.Require().Equal([]byte("payload"), (<-ch).Payload)
+			})
+		}
 	}
 }

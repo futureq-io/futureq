@@ -6,6 +6,8 @@ import (
 	"github.com/futureq-io/futureq/internal/config"
 )
 
+type candidateHeap []preloadCandidate
+
 // candidateHeapShift is captured when a topic is created, including worker-local
 // discovery heaps. Binary heaps use the same typed operations as wider heaps.
 func candidateHeapShift(kind config.HeapType) uint {

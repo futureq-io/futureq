@@ -10,8 +10,16 @@ import (
 
 	"github.com/futureq-io/futureq/internal/config"
 	deliverypb "github.com/futureq-io/protocol/proto/go/delivery"
-	"github.com/stretchr/testify/require"
+	"github.com/stretchr/testify/suite"
 )
+
+type CandidateHeapSuite struct {
+	suite.Suite
+}
+
+func TestCandidateHeapSuite(t *testing.T) {
+	suite.Run(t, new(CandidateHeapSuite))
+}
 
 var candidateHeapTypes = []config.HeapType{config.HeapBinary, config.Heap4Ary, config.Heap8Ary}
 
@@ -47,10 +55,10 @@ func sortedHeapCandidates(items candidateHeap) candidateHeap {
 	return ordered
 }
 
-func TestCandidateHeapOrderingAndPayloadRelease(t *testing.T) {
+func (s *CandidateHeapSuite) TestCandidateHeapOrderingAndPayloadRelease() {
 	for _, kind := range candidateHeapTypes {
 		for _, ties := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/ties=%t", kind, ties), func(t *testing.T) {
+			s.Run(fmt.Sprintf("%s/ties=%t", kind, ties), func() {
 				shift := candidateHeapShift(kind)
 				items := heapTestCandidates(10000, ties)
 				want := sortedHeapCandidates(items)
@@ -60,22 +68,22 @@ func TestCandidateHeapOrderingAndPayloadRelease(t *testing.T) {
 				}
 				backing := h[:cap(h)]
 				for _, expected := range want {
-					require.Equal(t, expected, h[0], "peek must match pop ordering")
-					require.Equal(t, expected, h.popCandidate(shift))
-					require.Equal(t, preloadCandidate{}, backing[len(h)], "popped slot must release payload")
+					s.Require().Equal(expected, h[0], "peek must match pop ordering")
+					s.Require().Equal(expected, h.popCandidate(shift))
+					s.Require().Equal(preloadCandidate{}, backing[len(h)], "popped slot must release payload")
 				}
-				require.Empty(t, h)
+				s.Require().Empty(h)
 				// Reusing an emptied heap must also handle the single-element case.
 				h.pushCandidate(items[0], shift)
-				require.Equal(t, items[0], h.popCandidate(shift))
+				s.Require().Equal(items[0], h.popCandidate(shift))
 			})
 		}
 	}
 }
 
-func TestCandidateHeapInterleavesEarlierArrivals(t *testing.T) {
+func (s *CandidateHeapSuite) TestCandidateHeapInterleavesEarlierArrivals() {
 	for _, kind := range candidateHeapTypes {
-		t.Run(string(kind), func(t *testing.T) {
+		s.Run(string(kind), func() {
 			shift := candidateHeapShift(kind)
 			var h candidateHeap
 			var pending candidateHeap
@@ -84,45 +92,45 @@ func TestCandidateHeapInterleavesEarlierArrivals(t *testing.T) {
 				pending = append(pending, item)
 				if i%3 == 0 {
 					pending = sortedHeapCandidates(pending)
-					require.Equal(t, pending[0], h.popCandidate(shift))
+					s.Require().Equal(pending[0], h.popCandidate(shift))
 					pending = pending[1:]
 				}
 			}
 			for _, expected := range sortedHeapCandidates(pending) {
-				require.Equal(t, expected, h.popCandidate(shift))
+				s.Require().Equal(expected, h.popCandidate(shift))
 			}
 		})
 	}
 }
 
-func TestCandidateHeapRebuildAndCompaction(t *testing.T) {
+func (s *CandidateHeapSuite) TestCandidateHeapRebuildAndCompaction() {
 	for _, kind := range candidateHeapTypes {
-		t.Run(string(kind), func(t *testing.T) {
+		s.Run(string(kind), func() {
 			p := &topicPreload{heapShift: candidateHeapShift(kind)}
 			d := &Dispatcher{}
 			var future candidateHeap
 			for _, item := range heapTestCandidates(1024, false) {
-				require.True(t, d.admitCandidate(p, item))
-				require.False(t, d.admitCandidate(p, item), "admission must deduplicate")
+				s.Require().True(d.admitCandidate(p, item))
+				s.Require().False(d.admitCandidate(p, item), "admission must deduplicate")
 				if !item.ready {
 					future = append(future, item)
 				}
 			}
 			d.releaseReady("orders", p)
-			require.Zero(t, d.readyCount)
-			require.Zero(t, p.readyCount)
-			require.Equal(t, len(future), d.preloadCount)
-			require.Equal(t, uint64(1), p.repairGeneration)
+			s.Require().Zero(d.readyCount)
+			s.Require().Zero(p.readyCount)
+			s.Require().Equal(len(future), d.preloadCount)
+			s.Require().Equal(uint64(1), p.repairGeneration)
 			for _, expected := range sortedHeapCandidates(future) {
-				require.Equal(t, expected, p.items.popCandidate(p.heapShift))
+				s.Require().Equal(expected, p.items.popCandidate(p.heapShift))
 				p.removeKey(expected.key)
 				p.compact()
 				if len(p.items) > 0 {
-					require.Less(t, cap(p.items), 4*len(p.items)+4)
+					s.Require().Less(cap(p.items), 4*len(p.items)+4)
 				}
 			}
-			require.Nil(t, p.items)
-			require.Nil(t, p.keys)
+			s.Require().Nil(p.items)
+			s.Require().Nil(p.keys)
 			// Rebuilds of empty/single-element heaps must not index a missing parent.
 			p.items.initCandidates(p.heapShift)
 			p.items = heapTestCandidates(1, false)
@@ -131,9 +139,9 @@ func TestCandidateHeapRebuildAndCompaction(t *testing.T) {
 	}
 }
 
-func TestTypedCandidateHeapOperationsDoNotAllocate(t *testing.T) {
+func (s *CandidateHeapSuite) TestTypedCandidateHeapOperationsDoNotAllocate() {
 	for _, kind := range candidateHeapTypes {
-		t.Run(string(kind), func(t *testing.T) {
+		s.Run(string(kind), func() {
 			shift := candidateHeapShift(kind)
 			h := heapTestCandidates(16384, false)
 			h.initCandidates(shift)
@@ -142,12 +150,12 @@ func TestTypedCandidateHeapOperationsDoNotAllocate(t *testing.T) {
 				item.due += 1000
 				h.pushCandidate(item, shift)
 			})
-			require.Zero(t, allocs)
+			s.Require().Zero(allocs)
 		})
 	}
 }
 
-func TestZeroValueCandidateHeapUsesBinaryOrdering(t *testing.T) {
+func (s *CandidateHeapSuite) TestZeroValueCandidateHeapUsesBinaryOrdering() {
 	items := heapTestCandidates(128, false)
 	want := sortedHeapCandidates(items)
 	for _, rebuild := range []bool{false, true} {
@@ -161,9 +169,9 @@ func TestZeroValueCandidateHeapUsesBinaryOrdering(t *testing.T) {
 			}
 		}
 		for _, expected := range want {
-			require.Equal(t, expected, h.popCandidate(0))
+			s.Require().Equal(expected, h.popCandidate(0))
 		}
-		require.Empty(t, h)
+		s.Require().Empty(h)
 	}
 }
 

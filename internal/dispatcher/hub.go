@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"iter"
 	"math"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -183,6 +184,25 @@ type groupDeliveryKey struct {
 	topic string
 	group string
 	key   string
+}
+
+type deliveryRecord struct {
+	message    *pb.QueueMessage
+	topic      string
+	group      string
+	expires    time.Time
+	epoch      uint64
+	sending    bool // true only after the sender authorizes an actual stream send
+	ackPending bool // ACK received, but persistence has not completed
+	token      []byte
+}
+
+// topicAssignment is immutable after publication. Local registry changes
+// discard it, and a metadata epoch or barrier change forces a rebuild.
+type topicAssignment struct {
+	barrier uint64
+	view    InterestView
+	groups  map[string]localGroup
 }
 
 // Hub manages consumer connections indexed by topic.
@@ -929,6 +949,40 @@ func (group localGroup) owner(slot, count int, key []byte) *ConsumerEntry {
 	return moduloWorker(group.members, group.consumers, key)
 }
 
+// ownedShardSlots returns the union of local group ranges for the requested layouts.
+func (v InterestView) ownedShardSlots(layouts int) shardSlotRanges {
+	var owned shardSlotRanges
+	for count := 1; count <= utils.MaxVirtualShards; count *= 2 {
+		if layouts&count == 0 {
+			continue
+		}
+		if len(v.universal) != 0 {
+			owned = append(owned, shardSlotRange{count, 2 * count})
+			continue
+		}
+		for _, group := range v.groups {
+			if len(group.local) == 0 {
+				continue
+			}
+			first, end := group.replica.shardRange(count)
+			if first < end {
+				owned = append(owned, shardSlotRange{count + first, count + end})
+			}
+		}
+	}
+	slices.SortFunc(owned, func(a, b shardSlotRange) int { return a.first - b.first })
+	merged := owned[:0]
+	for _, r := range owned {
+		last := len(merged) - 1
+		if last >= 0 && r.first <= merged[last].end {
+			merged[last].end = max(merged[last].end, r.end)
+		} else {
+			merged = append(merged, r)
+		}
+	}
+	return merged
+}
+
 func (v InterestView) hasLocalOwner(key []byte) bool {
 	for range v.localOwners(key) {
 		return true
@@ -1206,4 +1260,170 @@ func (h *Hub) DeliveryViewCurrent(topic string, epoch uint64) bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.registryEpoch == epoch
+}
+
+// Both Hub read locks must be held. The topic mutex serializes cold builds
+// without making the steady-state lookup contend with other sends.
+func (h *Hub) topicAssignmentLocked(topic string, sub *TopicSubscription) *topicAssignment {
+	if a := sub.assignment.Load(); a != nil && a.barrier == h.assignmentEpoch && a.view.Epoch == h.permitEpoch {
+		return a
+	}
+	sub.assignmentMu.Lock()
+	defer sub.assignmentMu.Unlock()
+	if a := sub.assignment.Load(); a != nil && a.barrier == h.assignmentEpoch && a.view.Epoch == h.permitEpoch {
+		return a
+	}
+	global := h.deliveryView(topic)
+	if !global.Active || global.Epoch != h.permitEpoch {
+		return nil
+	}
+	groups := sub.groupSnapshot()
+	a := &topicAssignment{
+		barrier: h.assignmentEpoch,
+		view:    InterestView{Active: true, Epoch: global.Epoch, Recipients: global.Recipients, sharded: h.localReplica != 0, assignmentEpoch: h.assignmentEpoch},
+		groups:  make(map[string]localGroup, len(groups)),
+	}
+	distribution := h.shardDistribution()
+	for id, consumers := range groups {
+		members := global.Groups[id]
+		if len(members) == 0 {
+			continue
+		}
+		group := localGroup{members: members, consumers: consumers}
+		if a.view.sharded {
+			group.replica = describeReplica(members, h.localReplica, distribution)
+			group.local = group.replica.localWorkers(members, consumers)
+		}
+		a.groups[id] = group
+		a.view.groups = append(a.view.groups, group)
+	}
+	for _, member := range global.Groups[""] {
+		if consumer := sub.universal[member.ID]; consumer != nil {
+			a.view.universal = append(a.view.universal, consumer)
+		}
+	}
+	sub.assignment.Store(a)
+	return a
+}
+
+func (h *Hub) assignedWorker(group localGroup, msg *pb.QueueMessage, key []byte, slot, count int) (*ConsumerEntry, []*ConsumerEntry) {
+	if group.replica.usesReplicaWorkers(count) {
+		if !group.replica.owns(slot, count, key) {
+			return nil, nil
+		}
+		return h.strategy.Select(group.local, msg), group.local
+	}
+	return moduloWorker(group.members, group.consumers, key), nil
+}
+
+// SetReadPermit is installed before serving consumers. The same duration must
+// be advertised by the metadata service when registering those consumers.
+func (h *Hub) SetReadPermit(duration time.Duration) {
+	h.deliveryMu.Lock()
+	defer h.deliveryMu.Unlock()
+	if duration > 0 {
+		h.readPermit = duration
+	}
+}
+
+func (h *Hub) DeliveryReadPermit() time.Duration {
+	h.deliveryMu.RLock()
+	defer h.deliveryMu.RUnlock()
+	return max(h.readPermit, time.Nanosecond)
+}
+
+func (h *Hub) SetDeliveryTimeout(timeout time.Duration) {
+	h.deliveryMu.Lock()
+	defer h.deliveryMu.Unlock()
+	h.inFlightTimeout = timeout
+}
+
+func (h *Hub) SetDeliveryFence(version func() (uint64, bool), timeout time.Duration) {
+	h.deliveryMu.Lock()
+	defer h.deliveryMu.Unlock()
+	h.version = version
+	h.inFlightTimeout = timeout
+}
+
+// GrantDeliveryPermit uses the start of the quorum read, never its completion:
+// a delayed read response cannot extend an old assignment's authorization.
+func (h *Hub) GrantDeliveryPermit(epoch uint64, readStarted time.Time) {
+	h.deliveryMu.Lock()
+	defer h.deliveryMu.Unlock()
+	current, active := h.version()
+	if current == epoch && active {
+		until := readStarted.Add(h.readPermit)
+		if h.permitEpoch == epoch && !until.After(h.permitUntil) {
+			return // a slower, older read cannot shorten a newer same-epoch grant
+		}
+		h.permitEpoch = epoch
+		h.permitUntil = until
+	}
+}
+
+// permitted requires deliveryMu to be held. Minority partitions, delayed
+// reads, and newly installed snapshots cannot keep serving stale assignments.
+func (h *Hub) permitted() bool {
+	if h.version == nil {
+		return true
+	}
+	epoch, active := h.version()
+	return active && epoch == h.permitEpoch && time.Now().Before(h.permitUntil)
+}
+
+func (h *Hub) CanSend(consumerID string, msg *pb.QueueMessage) bool {
+	h.deliveryMu.RLock()
+	defer h.deliveryMu.RUnlock()
+	if !h.permitted() {
+		return false
+	}
+	h.inFlightMu.Lock()
+	defer h.inFlightMu.Unlock()
+	record, exists := h.deliveryRecords[consumerID][string(msg.DeliveryTag)]
+	return exists && !record.ackPending && record.message == msg && time.Now().Before(record.expires) && (h.version == nil || record.epoch == h.permitEpoch)
+}
+
+// ExpireInFlight runs even while dispatch is frozen. Stalled consumers cannot
+// hold a rebalance forever, and old buffered sends are rejected by CanSend.
+func (h *Hub) ExpireInFlight(now time.Time) {
+	h.inFlightMu.Lock()
+	defer h.inFlightMu.Unlock()
+	for id, keys := range h.inFlightByConsumer {
+		kept := keys[:0]
+		for _, key := range keys {
+			if record, exists := h.deliveryRecords[id][string(key)]; exists && now.Before(record.expires) {
+				kept = append(kept, key)
+			} else {
+				h.removeDeliveryRecordLocked(id, string(key))
+			}
+		}
+		h.inFlightByConsumer[id] = kept
+	}
+}
+
+func (h *Hub) LocalConsumers() []ConsumerEntry {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	entries := make([]ConsumerEntry, 0, len(h.byID))
+	for _, entry := range h.byID {
+		entries = append(entries, *entry)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
+	return entries
+}
+
+func (h *Hub) LocalDeliveryRecipients(topic string) (uint64, []string, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	var recipients []string
+	if subscription := h.topics[topic]; subscription != nil {
+		for group := range subscription.groups {
+			recipients = append(recipients, metadata.DeliveryRecipient(group, ""))
+		}
+		for id := range subscription.universal {
+			recipients = append(recipients, metadata.DeliveryRecipient("", id))
+		}
+	}
+	sort.Strings(recipients)
+	return h.registryEpoch, recipients, true
 }
