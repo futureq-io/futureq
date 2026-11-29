@@ -134,3 +134,25 @@ func (c *ConsumerCoordinator) observeHeartbeats(now time.Time) (uint64, bool) {
 	}
 	return epoch, suspect && !pending
 }
+
+// RebalanceDrain bounds the wait for an observed pending epoch. All replicas
+// use their own monotonic observation time; delayed observers wait longer.
+type RebalanceDrain struct {
+	epoch uint64
+	since time.Time
+}
+
+func (d *RebalanceDrain) Expired(epoch uint64, pending bool, now time.Time, timeout time.Duration, permitBound ...time.Duration) bool {
+	if !pending {
+		d.since = time.Time{}
+		return false
+	}
+	if d.since.IsZero() || epoch != d.epoch {
+		d.epoch, d.since = epoch, now
+	}
+	permit := ConsumerReadPermit
+	if len(permitBound) > 0 {
+		permit = max(permit, permitBound[0])
+	}
+	return now.Sub(d.since) >= timeout+permit
+}

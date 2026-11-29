@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/futureq-io/futureq/internal/config"
+	raft "github.com/futureq-io/futureq/internal/raft/event"
 	"github.com/futureq-io/futureq/internal/storage"
 	"github.com/futureq-io/futureq/pkg/utils"
+	"github.com/futureq-io/stormoar/v4/statemachine"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/zap"
 )
@@ -243,4 +245,124 @@ func (s *DeleterSuite) TestDeleter_MarkDeleted_CopiesKey() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	require.Equal([]byte("original-key"), d.pending[0])
+}
+
+// Exercise the production ledger/backend path: a blocked Raft proposal must
+// neither serialize independent batches nor release their tracking prematurely.
+func (s *DeleterSuite) TestConcurrentDeletionFlushes() {
+	for _, kind := range []string{"ack", "delete"} {
+		s.Run(kind, func() {
+			type proposal struct {
+				cmd  []byte
+				done chan error
+			}
+			started := make(chan proposal, 8)
+			release := make(chan struct{})
+			propose := func(cmd []byte) (statemachine.Result, error) {
+				p := proposal{cmd: cmd, done: make(chan error, 1)}
+				started <- p
+				select {
+				case err := <-p.done:
+					return statemachine.Result{}, err
+				case <-release:
+					return statemachine.Result{}, errors.New("test stopping")
+				}
+			}
+			backend := NewRaftDeleteBackend(func(cmd []byte) error {
+				_, err := propose(cmd)
+				return err
+			}, zap.NewNop())
+			ledger := NewDeliveryLedger(nil, nil, backend, propose)
+			d := NewDeleter(ledger, time.Millisecond, zap.NewNop())
+			d.MaxConcurrentFlushes = 2
+			d.AcknowledgeBatch = ledger.Acknowledge
+			completed := make(chan byte, 8)
+			d.OnAcknowledged = func(acks []raft.DeliveryAck) {
+				for _, ack := range acks {
+					completed <- ack.Key[utils.EventKeySize-1]
+				}
+			}
+			d.OnDelete = func(key []byte) { completed <- key[utils.EventKeySize-1] }
+			enqueue := func(id byte) {
+				key := make([]byte, utils.EventKeySize)
+				key[utils.EventKeySize-1] = id
+				if kind == "ack" {
+					s.Require().True(d.TryMarkAcknowledged(key, "g:a"))
+				} else {
+					s.Require().True(d.TryMarkDeleted(key))
+				}
+			}
+			next := func() proposal {
+				select {
+				case p := <-started:
+					return p
+				case <-time.After(time.Second):
+					s.Require().FailNow("independent batch did not reach Raft")
+					return proposal{}
+				}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() { d.Run(ctx); close(done) }()
+			assert := s.Assert()
+			s.T().Cleanup(func() {
+				cancel()
+				close(release)
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+					assert.Fail("deleter did not stop")
+				}
+			})
+
+			enqueue(1)
+			first := next()
+			enqueue(2)
+			second := next() // First proposal is still blocked.
+			enqueue(3)
+			select {
+			case <-started:
+				s.Require().FailNow("exceeded configured concurrency")
+			case <-time.After(20 * time.Millisecond):
+			}
+			s.Require().Empty(completed, "submission must not release tracking")
+			d.mu.Lock()
+			tracked := len(d.ackKeys) + len(d.deleteKeys)
+			d.mu.Unlock()
+			s.Require().Equal(3, tracked, "queued and in-progress work remain tracked")
+
+			first.done <- nil
+			select {
+			case id := <-completed:
+				s.Require().Equal(byte(1), id)
+			case <-time.After(time.Second):
+				s.Require().FailNow("successful batch did not release tracking")
+			}
+			third := next()
+			second.done <- errors.New("no quorum")
+			retry := next()
+			s.Require().Equal(second.cmd, retry.cmd, "failed batch must be retried")
+			s.Require().Empty(completed, "failed batch must retain tracking")
+
+			cancel()
+			select {
+			case <-done:
+				s.Require().FailNow("shutdown abandoned outstanding proposals")
+			case <-time.After(20 * time.Millisecond):
+			}
+			third.done <- nil
+			retry.done <- nil
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				s.Require().FailNow("shutdown did not drain proposals")
+			}
+			s.Require().Len(completed, 2)
+			s.Require().Empty(started, "completed batches must not be resubmitted")
+			s.Require().Empty(d.ackKeys)
+			s.Require().Empty(d.deleteKeys)
+			s.Require().Empty(d.acks)
+			s.Require().Empty(d.pending)
+		})
+	}
 }

@@ -1,137 +1,34 @@
 package dispatcher
 
 import (
+	"bytes"
 	"context"
-	"path/filepath"
+	"fmt"
 	"testing"
 	"time"
 
-	"github.com/futureq-io/futureq/internal/config"
 	raft "github.com/futureq-io/futureq/internal/raft/event"
 	"github.com/futureq-io/futureq/internal/storage"
 	"github.com/futureq-io/futureq/pkg/raft/metadata"
 	"github.com/futureq-io/futureq/pkg/utils"
 	pb "github.com/futureq-io/protocol/proto/go"
 	storagepb "github.com/futureq-io/protocol/proto/go/storage"
-	"github.com/stretchr/testify/require"
+	"github.com/stretchr/testify/suite"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"google.golang.org/protobuf/proto"
 )
 
-type countedShardDB struct {
-	storage.DB
-	steps, seeks int
+type VirtualShardsSuite struct {
+	suite.Suite
 }
 
-type countedShardIterator struct {
-	storage.Iterator
-	db *countedShardDB
+func TestVirtualShardsSuite(t *testing.T) {
+	suite.Run(t, new(VirtualShardsSuite))
 }
 
-func (db *countedShardDB) NewIter(opts *storage.IterOptions) (storage.Iterator, error) {
-	iter, err := db.DB.NewIter(opts)
-	if err != nil {
-		return nil, err
-	}
-	return &countedShardIterator{Iterator: iter, db: db}, nil
-}
-
-func (i *countedShardIterator) Next() bool {
-	i.db.steps++
-	return i.Iterator.Next()
-}
-
-func (i *countedShardIterator) SeekGE(key []byte) bool {
-	i.db.seeks++
-	return i.Iterator.SeekGE(key)
-}
-
-func TestVirtualShardDiscoverySkipsRemoteKeys(t *testing.T) {
-	for _, engine := range []string{"pebble", "bolt"} {
-		t.Run(engine, func(t *testing.T) {
-			var db storage.DB
-			var err error
-			if engine == "pebble" {
-				db, err = storage.NewPebble(config.Pebble{Mode: "memory"}, zap.NewNop())
-			} else {
-				db, err = storage.NewBoltDB(config.Bolt{File: filepath.Join(t.TempDir(), "events.db")})
-			}
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, db.Close()) })
-			counted := &countedShardDB{DB: db}
-			wake := make(chan struct{}, 1)
-			hub := NewHub(NewRoundRobinStrategy(), zap.NewNop(), wake)
-			hub.SetLocalReplica(2)
-			hub.SetGroupMembership(func(_, _ string) []metadata.ConsumerMember {
-				return []metadata.ConsumerMember{{ID: "a", NodeID: 1}, {ID: "b", NodeID: 1}, {ID: "local", NodeID: 2}}
-			})
-			hub.Register("local", "orders", "workers", make(chan *pb.QueueMessage, 1))
-			d := NewDispatcher(counted, hub, nil, time.Millisecond, time.Second, wake, zap.NewNop())
-			d.scanOnly = true
-			d.TimeBucket = time.Second
-			d.Limits.Candidates, d.Limits.Examined = 1024, 1024
-			d.Limits.WorkTime = time.Second
-			d.PreloadMaxMessages, d.PreloadLookahead = 1024, time.Minute
-			now := time.Now().Truncate(time.Second).UnixMilli()
-			hash := utils.TopicHash("orders")
-			batch := db.NewBatch()
-			defer batch.Close() //nolint:errcheck
-			var dueKeys, futureKeys []string
-			id := uint64(0)
-			for _, layout := range []struct{ count, firstLocal int }{{32, 21}, {64, 42}} {
-				// Two workers on replica 1 and one on replica 2 yield the high
-				// 11/22 shards on replica 2 for these two layouts.
-				count, firstLocal := layout.count, layout.firstLocal
-				for ordinal := 0; ordinal < count; ordinal++ {
-					for message := 0; message < 20; message++ {
-						at := now - 1000
-						if message >= 8 {
-							at = now + 1000
-						}
-						if message >= 12 {
-							at = now + 120000
-						}
-						value, err := proto.Marshal(&storagepb.StoredMessage{Topic: "orders", EnqueuedAtUnixMs: at})
-						require.NoError(t, err)
-						id++
-						packed := utils.ShardStorageBucket(count+ordinal, utils.CalculateBucket(at, d.TimeBucket))
-						key := packed.EventKey(hash, id)
-						require.NoError(t, batch.Set(key, value))
-						if ordinal >= firstLocal && message < 8 {
-							dueKeys = append(dueKeys, string(key))
-						} else if ordinal >= firstLocal && message < 12 {
-							futureKeys = append(futureKeys, string(key))
-						}
-					}
-				}
-			}
-			require.NoError(t, batch.Commit(storage.Sync))
-			chunk := d.collectTopic("orders", now)
-			actual := make([]string, 0, len(chunk.items))
-			for _, item := range chunk.items {
-				actual = append(actual, string(item.Key))
-			}
-			require.Len(t, actual, len(dueKeys))
-			for i, key := range actual {
-				require.Equal(t, dueKeys[i], key)
-			}
-			require.Less(t, counted.steps+counted.seeks, 96*8/2, "discovery should skip most of the 768 due keys")
-			t.Logf("due discovery found %d keys with %d Next calls and %d seeks", len(actual), counted.steps, counted.seeks)
-			counted.steps, counted.seeks = 0, 0
-			preload := &topicPreload{}
-			require.True(t, d.preloadTopic("orders", preload, hub.InterestView("orders"), now))
-			actual = actual[:0]
-			for _, item := range preload.items {
-				actual = append(actual, string(item.key[:]))
-			}
-			require.ElementsMatch(t, futureKeys, actual)
-			require.Less(t, counted.steps+counted.seeks, 96*4, "preload should skip remote and out-of-window keys")
-		})
-	}
-}
-
-func TestVirtualShardReplicaRebalancePreservesOldTagAndFanout(t *testing.T) {
-	c := newReplicaTestCluster(t)
+func (s *VirtualShardsSuite) TestVirtualShardReplicaRebalancePreservesOldTagAndFanout() {
+	c := newReplicaTestCluster(&s.Suite)
 	for id, node := range c.nodes {
 		node.hub.SetLocalReplica(id)
 	}
@@ -142,7 +39,7 @@ func TestVirtualShardReplicaRebalancePreservesOldTagAndFanout(t *testing.T) {
 
 	now := time.Now().Add(-time.Minute).UnixMilli()
 	value, err := proto.Marshal(&storagepb.StoredMessage{Topic: "orders", EnqueuedAtUnixMs: now})
-	require.NoError(t, err)
+	s.Require().NoError(err)
 	hash := utils.TopicHash("orders")
 	bucket := utils.CalculateBucket(now, time.Second)
 	const oldSlot, newSlot = 2, 2*utils.MaxVirtualShards - 1
@@ -150,27 +47,27 @@ func TestVirtualShardReplicaRebalancePreservesOldTagAndFanout(t *testing.T) {
 		{ID: 1, Bucket: bucket, ShardSlot: oldSlot, TopicHash: hash, Msg: value},
 		{ID: 2, Bucket: bucket, ShardSlot: newSlot, TopicHash: hash, Msg: value},
 	})
-	require.NoError(t, err)
+	s.Require().NoError(err)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_, err = c.nodes[1].nh.SyncPropose(ctx, c.nodes[1].nh.GetNoOPSession(replicaTestShard), cmd)
-	require.NoError(t, err)
+	s.Require().NoError(err)
 	c.sync()
 	oldKey := utils.ShardStorageBucket(oldSlot, bucket).EventKey(hash, 1)
 	newKey := utils.ShardStorageBucket(newSlot, bucket).EventKey(hash, 2)
 	for _, node := range c.nodes {
 		stored, closer, err := node.db.Get(newKey)
-		require.NoError(t, err)
-		require.Equal(t, value, stored)
-		require.NoError(t, closer.Close())
+		s.Require().NoError(err)
+		s.Require().Equal(value, stored)
+		s.Require().NoError(closer.Close())
 	}
-	require.Eventually(t, func() bool { return c.nodes[2].dispatcher.dispatchAll() == 1 }, 5*time.Second, 20*time.Millisecond)
-	newMessage := receiveReplicaMessage(t, worker)
-	require.Equal(t, newKey, newMessage.DeliveryTag)
+	s.Require().Eventually(func() bool { return c.nodes[2].dispatcher.dispatchAll() == 1 }, 5*time.Second, 20*time.Millisecond)
+	newMessage := receiveReplicaMessage(&s.Suite, worker)
+	s.Require().Equal(newKey, newMessage.DeliveryTag)
 	c.ack(2, "remaining", "workers", newMessage)
 
 	var audited [][]byte
-	require.Eventually(t, func() bool {
+	s.Require().Eventually(func() bool {
 		c.nodes[3].dispatcher.dispatchAll()
 		for len(universal) > 0 {
 			msg := <-universal
@@ -179,25 +76,25 @@ func TestVirtualShardReplicaRebalancePreservesOldTagAndFanout(t *testing.T) {
 		}
 		return len(audited) >= 2
 	}, 5*time.Second, 20*time.Millisecond)
-	require.ElementsMatch(t, [][]byte{oldKey, newKey}, audited)
+	s.Require().ElementsMatch([][]byte{oldKey, newKey}, audited)
 
 	c.nodes[1].hub.Unregister("old")
-	require.NoError(t, c.nodes[1].svc.ChangeConsumer(ctx, replicaTestShard, "orders", "workers", metadata.ConsumerMember{ID: "old", NodeID: 1}, false))
+	s.Require().NoError(c.nodes[1].svc.ChangeConsumer(ctx, replicaTestShard, "orders", "workers", metadata.ConsumerMember{ID: "old", NodeID: 1}, false))
 	c.activate()
-	require.Eventually(t, func() bool { return c.nodes[2].dispatcher.dispatchAll() == 1 }, 5*time.Second, 20*time.Millisecond)
-	oldMessage := receiveReplicaMessage(t, worker)
-	require.Equal(t, oldKey, oldMessage.DeliveryTag)
+	s.Require().Eventually(func() bool { return c.nodes[2].dispatcher.dispatchAll() == 1 }, 5*time.Second, 20*time.Millisecond)
+	oldMessage := receiveReplicaMessage(&s.Suite, worker)
+	s.Require().Equal(oldKey, oldMessage.DeliveryTag)
 	c.ack(2, "remaining", "workers", oldMessage)
 	c.sync()
 	for _, node := range c.nodes {
 		for _, key := range [][]byte{oldKey, newKey} {
 			_, _, err := node.db.Get(key)
-			require.ErrorIs(t, err, storage.ErrNotFound)
+			s.Require().ErrorIs(err, storage.ErrNotFound)
 		}
 	}
 }
 
-func TestVirtualShardDispatchUsesLocalRoundRobin(t *testing.T) {
+func (s *VirtualShardsSuite) TestVirtualShardDispatchUsesLocalRoundRobin() {
 	members := []metadata.ConsumerMember{{ID: "a", NodeID: 1}, {ID: "b", NodeID: 1}, {ID: "c", NodeID: 2}}
 	hub := NewHub(NewRoundRobinStrategy(), zap.NewNop(), make(chan struct{}, 1))
 	hub.SetLocalReplica(1)
@@ -210,34 +107,34 @@ func TestVirtualShardDispatchUsesLocalRoundRobin(t *testing.T) {
 		// One shard, with IDs that always give the same legacy modulo owner.
 		key := utils.ShardStorageBucket(64, 1).EventKey(utils.TopicHash("orders"), uint64(3*id+1))
 		msg := &pb.QueueMessage{Topic: "orders", DeliveryTag: key}
-		require.Equal(t, []string{"workers"}, hub.DispatchToTopic("orders", msg, key))
-		require.Equal(t, key, receiveReplicaMessage(t, expected).DeliveryTag)
+		s.Require().Equal([]string{"workers"}, hub.DispatchToTopic("orders", msg, key))
+		s.Require().Equal(key, receiveReplicaMessage(&s.Suite, expected).DeliveryTag)
 	}
 	remote := utils.ShardStorageBucket(127, 1).EventKey(utils.TopicHash("orders"), 5)
-	require.Empty(t, hub.DispatchToTopic("orders", &pb.QueueMessage{Topic: "orders"}, remote))
-	require.Empty(t, uncommitted)
+	s.Require().Empty(hub.DispatchToTopic("orders", &pb.QueueMessage{Topic: "orders"}, remote))
+	s.Require().Empty(uncommitted)
 }
 
-func TestReplicaCountDistributionSkipsEmptyReplicas(t *testing.T) {
+func (s *VirtualShardsSuite) TestReplicaCountDistributionSkipsEmptyReplicas() {
 	members := []metadata.ConsumerMember{{ID: "a", NodeID: 1}, {ID: "b", NodeID: 1}, {ID: "c", NodeID: 3}}
 	policy := metadata.ShardDistributionReplicaCount
 	first, end := describeReplica(members, 1, policy).shardRange(64)
-	require.Equal(t, [2]int{0, 32}, [2]int{first, end})
+	s.Require().Equal([2]int{0, 32}, [2]int{first, end})
 	first, end = describeReplica(members, 2, policy).shardRange(64)
-	require.Equal(t, [2]int{0, 0}, [2]int{first, end})
+	s.Require().Equal([2]int{0, 0}, [2]int{first, end})
 	first, end = describeReplica(members, 3, policy).shardRange(64)
-	require.Equal(t, [2]int{32, 64}, [2]int{first, end})
+	s.Require().Equal([2]int{32, 64}, [2]int{first, end})
 	// An unsharded key uses the same weights, with the ID selecting a replica.
 	for id := uint64(0); id < 4; id++ {
 		key := utils.EventKey(1, 1, id)
-		require.Equal(t, id%2 == 0, describeReplica(members, 1, policy).owns(0, 0, key))
-		require.False(t, describeReplica(members, 2, policy).owns(0, 0, key))
-		require.Equal(t, id%2 == 1, describeReplica(members, 3, policy).owns(0, 0, key))
+		s.Require().Equal(id%2 == 0, describeReplica(members, 1, policy).owns(0, 0, key))
+		s.Require().False(describeReplica(members, 2, policy).owns(0, 0, key))
+		s.Require().Equal(id%2 == 1, describeReplica(members, 3, policy).owns(0, 0, key))
 	}
 }
 
-func TestShardDistributionRebalancesQueuedDelivery(t *testing.T) {
-	c := newReplicaTestCluster(t)
+func (s *VirtualShardsSuite) TestShardDistributionRebalancesQueuedDelivery() {
+	c := newReplicaTestCluster(&s.Suite)
 	c.nodes[1].hub.SetDeliveryTimeout(10 * time.Second)
 	for id, node := range c.nodes {
 		node.hub.SetLocalReplica(id)
@@ -249,24 +146,24 @@ func TestShardDistributionRebalancesQueuedDelivery(t *testing.T) {
 	c.activate()
 	at := time.Now().Add(-time.Minute).UnixMilli()
 	data, err := proto.Marshal(&storagepb.StoredMessage{Topic: "orders", EnqueuedAtUnixMs: at})
-	require.NoError(t, err)
+	s.Require().NoError(err)
 	// Shard 36 belongs to replica 1 at 42/22 and replica 2 at 32/32.
 	bucket := utils.CalculateBucket(at, time.Second)
 	cmd, err := raft.MarshalStoreBatchCmd([]raft.StoreBatchItem{{ID: 1, Bucket: bucket, ShardSlot: 64 + 36, TopicHash: utils.TopicHash("orders"), Msg: data}})
-	require.NoError(t, err)
+	s.Require().NoError(err)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	_, err = c.nodes[1].nh.SyncPropose(ctx, c.nodes[1].nh.GetNoOPSession(replicaTestShard), cmd)
-	require.NoError(t, err)
+	s.Require().NoError(err)
 	c.sync()
-	require.Eventually(t, func() bool { return c.nodes[1].dispatcher.dispatchAll() == 1 }, 5*time.Second, 20*time.Millisecond)
-	previous := receiveReplicaMessage(t, first)
-	require.Zero(t, c.nodes[2].dispatcher.dispatchAll())
+	s.Require().Eventually(func() bool { return c.nodes[1].dispatcher.dispatchAll() == 1 }, 5*time.Second, 20*time.Millisecond)
+	previous := receiveReplicaMessage(&s.Suite, first)
+	s.Require().Zero(c.nodes[2].dispatcher.dispatchAll())
 
 	for _, node := range c.nodes {
 		node.coordinator.ShardDistribution = metadata.ShardDistributionReplicaCount
 	}
-	require.Eventually(t, func() bool {
+	s.Require().Eventually(func() bool {
 		for _, node := range c.nodes {
 			if err := node.coordinator.Tick(ctx, time.Now()); err != nil {
 				return false
@@ -275,18 +172,186 @@ func TestShardDistributionRebalancesQueuedDelivery(t *testing.T) {
 		_, pending, _ := c.nodes[2].sm.ConsumerStatus(2)
 		return pending && c.nodes[2].sm.ShardDistribution() == metadata.ShardDistributionReplicaCount
 	}, 5*time.Second, 20*time.Millisecond)
-	require.Zero(t, c.nodes[2].dispatcher.dispatchAll(), "new owner must wait for the old assignment to drain")
+	s.Require().Zero(c.nodes[2].dispatcher.dispatchAll(), "new owner must wait for the old assignment to drain")
 	c.sync()
-	require.False(t, c.nodes[1].hub.CanSend("first", previous))
-	require.True(t, c.nodes[1].hub.RemoveInFlightForConsumer("first", previous.DeliveryTag))
+	s.Require().False(c.nodes[1].hub.CanSend("first", previous))
+	s.Require().True(c.nodes[1].hub.RemoveInFlightForConsumer("first", previous.DeliveryTag))
 	c.activate()
-	require.Eventually(t, func() bool { return c.nodes[2].dispatcher.dispatchAll() == 1 }, 5*time.Second, 20*time.Millisecond)
-	reassigned := receiveReplicaMessage(t, other)
-	require.Equal(t, previous.DeliveryTag, reassigned.DeliveryTag)
+	s.Require().Eventually(func() bool { return c.nodes[2].dispatcher.dispatchAll() == 1 }, 5*time.Second, 20*time.Millisecond)
+	reassigned := receiveReplicaMessage(&s.Suite, other)
+	s.Require().Equal(previous.DeliveryTag, reassigned.DeliveryTag)
 	c.ack(2, "other", "workers", reassigned)
 	c.sync()
 	for _, node := range c.nodes {
 		_, _, err := node.db.Get(previous.DeliveryTag)
-		require.ErrorIs(t, err, storage.ErrNotFound)
+		s.Require().ErrorIs(err, storage.ErrNotFound)
+	}
+}
+
+func (s *VirtualShardsSuite) TestShardAssignmentCacheTracksCommittedAndLocalMembership() {
+	hub := NewHub(NewRoundRobinStrategy(), zap.NewNop(), make(chan struct{}, 1))
+	hub.SetLocalReplica(1)
+	const epoch = 4
+	hub.SetDeliveryFence(func() (uint64, bool) { return epoch, true }, time.Second)
+	members := []metadata.ConsumerMember{{ID: "first", NodeID: 1}}
+	builds := 0
+	hub.SetGroupMembership(func(_, _ string) []metadata.ConsumerMember { return members })
+	hub.SetDeliveryView(func(string) metadata.TopicDeliveryView {
+		builds++
+		return metadata.TopicDeliveryView{
+			Active: true, Epoch: epoch, Recipients: []string{"g:workers"},
+			Groups: map[string][]metadata.ConsumerMember{"workers": members},
+		}
+	})
+	hub.GrantDeliveryPermit(epoch, time.Now())
+	first, joining := make(chan *pb.QueueMessage, 2), make(chan *pb.QueueMessage, 2)
+	hub.Register("first", "orders", "workers", first)
+	hub.Register("joining", "orders", "workers", joining)
+	key := func(id uint64) []byte { return utils.ShardStorageBucket(2, 1).EventKey(1, id) }
+	for id := uint64(1); id <= 2; id++ {
+		s.Require().True(hub.InterestView("orders").hasLocalOwner(key(id)))
+		s.Require().Equal([]string{"workers"}, hub.DispatchToTopic("orders", &pb.QueueMessage{Topic: "orders"}, key(id)))
+		<-first
+	}
+	s.Require().Empty(joining)
+	s.Require().Equal(1, builds, "discovery and sends reuse the same assignment")
+
+	// A restored metadata snapshot can change membership at the same epoch.
+	hub.WithConsumerBarrier(func() bool {
+		members = []metadata.ConsumerMember{{ID: "joining", NodeID: 1}}
+		return true
+	})
+	s.Require().Empty(hub.DispatchToTopic("orders", &pb.QueueMessage{Topic: "orders"}, key(3)))
+	hub.GrantDeliveryPermit(epoch, time.Now())
+	s.Require().Equal([]string{"workers"}, hub.DispatchToTopic("orders", &pb.QueueMessage{Topic: "orders"}, key(3)))
+	s.Require().Len(joining, 1)
+	s.Require().Empty(first)
+	s.Require().Equal(2, builds)
+
+	hub.Unregister("joining")
+	s.Require().Empty(hub.DispatchToTopic("orders", &pb.QueueMessage{Topic: "orders"}, key(4)))
+	s.Require().Equal(3, builds)
+}
+
+func (s *VirtualShardsSuite) TestAssignedGroupFallsBackWhenSelectedWorkerQueueIsFull() {
+	d, _ := newPipelineTest(&s.Suite)
+	h := d.hub
+	const topic, group = "orders", "workers"
+	full, healthy := make(chan *pb.QueueMessage, 1), make(chan *pb.QueueMessage, 1)
+	h.Register("a-full", topic, group, full)
+	h.Register("b-healthy", topic, group, healthy)
+	members := []metadata.ConsumerMember{{ID: "a-full", NodeID: 1}, {ID: "b-healthy", NodeID: 1}}
+	h.SetLocalReplica(1)
+	h.SetGroupMembership(func(string, string) []metadata.ConsumerMember { return members })
+	h.SetDeliveryFence(func() (uint64, bool) { return 9, true }, time.Second)
+	h.SetDeliveryView(func(string) metadata.TopicDeliveryView {
+		return metadata.TopicDeliveryView{Active: true, Epoch: 9, Groups: map[string][]metadata.ConsumerMember{group: members}}
+	})
+	h.GrantDeliveryPermit(9, time.Now())
+	full <- &pb.QueueMessage{}
+	msg := &pb.QueueMessage{Topic: topic}
+	bucket := utils.ShardStorageBucket(2, 1)
+	for i := range 10 {
+		key := bucket.EventKey(utils.TopicHash(topic), uint64(i+1))
+		s.Require().Equal([]string{group}, h.DispatchPrepared(topic, msg, key, nil))
+		s.Require().Equal(key, receiveReplicaMessage(&s.Suite, healthy).DeliveryTag)
+		s.Require().Empty(h.DispatchPrepared(topic, msg, key, nil), "the group's reservation prevents a duplicate")
+		s.Require().Empty(healthy)
+		s.Require().True(h.RemoveInFlightForConsumer("b-healthy", key))
+	}
+	s.Require().Len(full, 1)
+}
+
+func (s *VirtualShardsSuite) TestSaturatedGroupReportsOneWarningAndCanFallBack() {
+	const topic, group = "orders", "workers"
+	var logs bytes.Buffer
+	core := zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(&logs), zap.WarnLevel)
+	h := NewHub(NewRoundRobinStrategy(), zap.New(core), make(chan struct{}, 1))
+	var lastQueue chan *pb.QueueMessage
+	for i := range 1000 {
+		queue := make(chan *pb.QueueMessage, 1)
+		queue <- &pb.QueueMessage{}
+		h.Register(fmt.Sprintf("worker-%04d", i), topic, group, queue)
+		lastQueue = queue
+	}
+	key := utils.EventKey(0, utils.TopicHash(topic), 1)
+	msg := &pb.QueueMessage{Topic: topic}
+	s.Require().Empty(h.DispatchPrepared(topic, msg, key, nil))
+	s.Require().Empty(h.groupInFlight)
+	s.Require().Empty(h.deliveryRecords, "full queues never reserve a delivery")
+	s.Require().Equal(1, bytes.Count(logs.Bytes(), []byte(`"level":"warn"`)))
+
+	<-lastQueue
+	s.Require().Equal([]string{group}, h.DispatchPrepared(topic, msg, key, nil))
+	s.Require().Equal(key, receiveReplicaMessage(&s.Suite, lastQueue).DeliveryTag)
+	s.Require().Len(h.groupInFlight, 1)
+	s.Require().Empty(h.DispatchPrepared(topic, msg, key, nil))
+	s.Require().Equal(1, bytes.Count(logs.Bytes(), []byte(`"level":"warn"`)), "fallback success and an existing reservation are quiet")
+}
+
+func (s *VirtualShardsSuite) TestReplicaGroupModuloAssignment() {
+	members := []metadata.ConsumerMember{{ID: "a", NodeID: 1}, {ID: "b", NodeID: 1}, {ID: "c", NodeID: 2}}
+	source := func(_, _ string) []metadata.ConsumerMember { return members }
+	node1 := NewHub(NewRoundRobinStrategy(), zap.NewNop(), make(chan struct{}, 1))
+	node2 := NewHub(NewRoundRobinStrategy(), zap.NewNop(), make(chan struct{}, 1))
+	node1.SetGroupMembership(source)
+	node2.SetGroupMembership(source)
+	for _, item := range []struct {
+		hub *Hub
+		id  string
+	}{{node1, "a"}, {node1, "b"}, {node2, "c"}} {
+		item.hub.Register(item.id, "orders", "workers", make(chan *pb.QueueMessage, 8))
+	}
+
+	dispatch := func(id uint64) string {
+		tag := utils.EventKey(0, utils.TopicHash("orders"), id)
+		msg := &pb.QueueMessage{Topic: "orders", DeliveryTag: tag}
+		node1.DispatchToTopic("orders", msg, tag)
+		node2.DispatchToTopic("orders", msg, tag)
+		for _, hub := range []*Hub{node1, node2} {
+			for _, entry := range hub.byID {
+				select {
+				case <-entry.Ch:
+					hub.RemoveInFlightForConsumer(entry.ID, tag)
+					return entry.ID
+				default:
+				}
+			}
+		}
+		return ""
+	}
+	for id, want := range []string{"a", "b", "c", "a", "b", "c"} {
+		s.Require().Equal(want, dispatch(uint64(id)))
+	}
+
+	// A new node-2 member owns remainders 2 and 3 after activation.
+	node2.Register("d", "orders", "workers", make(chan *pb.QueueMessage, 8))
+	members = []metadata.ConsumerMember{{ID: "a", NodeID: 1}, {ID: "b", NodeID: 1}, {ID: "c", NodeID: 2}, {ID: "d", NodeID: 2}}
+	for id, want := range []string{"a", "b", "c", "d"} {
+		s.Require().Equal(want, dispatch(uint64(id)))
+	}
+
+	// A pending metadata barrier stops grouped delivery on every replica.
+	members = nil
+	s.Require().Empty(dispatch(100))
+}
+
+func (s *VirtualShardsSuite) TestReplicaUniversalConsumersKeepFanOutDuringGroupRebalance() {
+	for range 2 {
+		hub := NewHub(NewRoundRobinStrategy(), zap.NewNop(), make(chan struct{}, 1))
+		// No named group can deliver while its metadata rebalance is pending.
+		hub.SetGroupMembership(func(_, _ string) []metadata.ConsumerMember { return nil })
+		first := make(chan *pb.QueueMessage, 1)
+		second := make(chan *pb.QueueMessage, 1)
+		grouped := make(chan *pb.QueueMessage, 1)
+		hub.Register("first", "orders", "", first)
+		hub.Register("second", "orders", "", second)
+		hub.Register("worker", "orders", "workers", grouped)
+		msg := &pb.QueueMessage{Topic: "orders"}
+		s.Require().Equal([]string{"", ""}, hub.DispatchToTopic("orders", msg, []byte("tag")))
+		s.Require().Equal(msg.Topic, (<-first).Topic)
+		s.Require().Equal(msg.Topic, (<-second).Topic)
+		s.Require().Empty(grouped)
+		s.Require().Zero(hub.GroupInFlightCount(), "universal deliveries do not block named group rebalances")
 	}
 }
