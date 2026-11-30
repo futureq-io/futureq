@@ -155,7 +155,10 @@ func (s *EventStateMachine) applyEntry(batch storage.Batch, delivery *DeliveryBa
 				}
 			}
 			bucket := utils.ShardStorageBucket(it.ShardSlot, it.Bucket)
-			data := repository.EncodeStoredEvent(it.Msg, it.Receipt)
+			data, err := repository.EncodeStoredEvent(it.Msg, it.Receipt)
+			if err != nil {
+				return statemachine.Result{}, nil, 0, err
+			}
 			key, err := s.repo.StoreRawWithBatch(batch, it.ID, bucket, it.TopicHash, it.Indexes, data)
 			if err != nil {
 				return statemachine.Result{}, nil, 0, fmt.Errorf("raft: StoreRawWithBatch: %w", err)

@@ -41,7 +41,11 @@ func BenchmarkDeliveryAckOverlay(b *testing.B) {
 			if err := batch.Set(key, []byte("payload")); err != nil {
 				b.Fatal(err)
 			}
-			if err := batch.Set(key, repository.EncodeStoredEvent(nil, data)); err != nil {
+			value, err := repository.EncodeStoredEvent(nil, data)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := batch.Set(key, value); err != nil {
 				b.Fatal(err)
 			}
 			if err := batch.Commit(storage.NoSync); err != nil {

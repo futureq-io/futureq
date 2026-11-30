@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -160,6 +161,21 @@ func (s *EventRepositorySuite) TestStoreWithBatch_KeyLayout() {
 	require.NoError(err)
 	require.Equal(utils.TopicHash("payments"), th)
 	require.Equal(uint64(19), bucket)
+}
+
+func (s *EventRepositorySuite) TestStoredEventSizeChecksIntBoundary() {
+	require := s.Require()
+	// A one-byte receipt has a one-byte length prefix.
+	maxMessage := math.MaxInt - len(storedReceiptTag) - 2
+	size, err := storedEventSize(maxMessage, 1)
+	require.NoError(err)
+	require.Equal(math.MaxInt, size)
+	_, err = storedEventSize(maxMessage+1, 1)
+	require.Error(err)
+	_, err = storedEventSize(0, math.MaxInt)
+	require.Error(err)
+	_, err = storedEventSize(math.MaxInt, math.MaxInt)
+	require.Error(err)
 }
 
 func (s *EventRepositorySuite) TestStoreWithBatch_StoredValueIsMarshalledMessage() {

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -27,14 +28,28 @@ const storedReceiptField protowire.Number = 50000
 
 var storedReceiptTag = protowire.AppendTag(nil, storedReceiptField, protowire.BytesType)
 
-func EncodeStoredEvent(message, receipt []byte) []byte {
+func EncodeStoredEvent(message, receipt []byte) ([]byte, error) {
 	if len(receipt) == 0 {
-		return message
+		return message, nil
 	}
-	data := make([]byte, 0, len(storedReceiptTag)+protowire.SizeBytes(len(receipt))+len(message))
+	size, err := storedEventSize(len(message), len(receipt))
+	if err != nil {
+		return nil, err
+	}
+	data := make([]byte, 0, size)
 	data = append(data, storedReceiptTag...)
 	data = protowire.AppendBytes(data, receipt)
-	return append(data, message...)
+	return append(data, message...), nil
+}
+
+func storedEventSize(messageLen, receiptLen int) (int, error) {
+	// Add the small header in uint64 because receiptLen can be as large as MaxInt.
+	headerLen := len(storedReceiptTag) + protowire.SizeVarint(uint64(receiptLen))
+	prefixLen := uint64(receiptLen) + uint64(headerLen)
+	if prefixLen > uint64(math.MaxInt)-uint64(messageLen) {
+		return 0, errors.New("encoded event size exceeds int range")
+	}
+	return int(prefixLen + uint64(messageLen)), nil
 }
 
 // SplitStoredEvent returns slices into value. An event may have no receipt
@@ -106,7 +121,11 @@ func (er *EventRepository) StoreWithBatch(b storage.Batch, id uint64, msg *stora
 		return nil, fmt.Errorf("failed to marshal message for topic %q: %w", msg.Topic, err)
 	}
 
-	if err := b.Set(key, EncodeStoredEvent(data, receipt)); err != nil {
+	value, err := EncodeStoredEvent(data, receipt)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.Set(key, value); err != nil {
 		return nil, err
 	}
 

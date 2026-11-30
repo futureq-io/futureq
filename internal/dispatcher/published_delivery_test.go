@@ -46,7 +46,11 @@ func setStoredReceipt(t testing.TB, db storage.DB, batch storage.Batch, key, rec
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := batch.Set(key, repository.EncodeStoredEvent(message, receipt)); err != nil {
+	value, err = repository.EncodeStoredEvent(message, receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Set(key, value); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -60,7 +64,9 @@ func putPublishedEvent(s *suite.Suite, d *Dispatcher, id uint64, due int64, name
 	s.Require().NoError(err)
 	b := d.db.NewBatch()
 	defer b.Close() //nolint:errcheck
-	s.Require().NoError(b.Set(key, repository.EncodeStoredEvent(msg, receipt)))
+	value, err := repository.EncodeStoredEvent(msg, receipt)
+	s.Require().NoError(err)
+	s.Require().NoError(b.Set(key, value))
 	s.Require().NoError(b.Commit(storage.Sync))
 	return key
 }

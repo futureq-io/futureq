@@ -289,7 +289,11 @@ func (b *DeliveryBatch) Flush() error {
 		if err != nil {
 			return err
 		}
-		if err := b.batch.Set([]byte(key), repository.EncodeStoredEvent(b.messages[key], data)); err != nil {
+		value, err := repository.EncodeStoredEvent(b.messages[key], data)
+		if err != nil {
+			return err
+		}
+		if err := b.batch.Set([]byte(key), value); err != nil {
 			return err
 		}
 		delete(b.dirty, key)

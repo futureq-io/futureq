@@ -38,7 +38,9 @@ func putReceipt(t *testing.T, s *Service, id uint64, recipients ...string) []byt
 	require.NoError(t, err)
 	b := s.DB.NewBatch()
 	defer b.Close() //nolint:errcheck
-	require.NoError(t, b.Set(key, repository.EncodeStoredEvent([]byte("payload"), receipt)))
+	value, err := repository.EncodeStoredEvent([]byte("payload"), receipt)
+	require.NoError(t, err)
+	require.NoError(t, b.Set(key, value))
 	require.NoError(t, b.Commit(storage.Sync))
 	return key
 }
