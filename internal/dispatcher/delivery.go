@@ -29,8 +29,6 @@ type DeliveryLedger struct {
 	backend    DeleteBackend
 	mu         sync.Mutex // serializes standalone prepare/ACK/explicit delete
 	OnDelete   func([][]byte)
-	// Installed before Run in standalone mode, shared with publishing.
-	StandaloneReceipts *raft.StandaloneReceiptCache
 	// Installed before Run; allows a bounded preparation job to cancel its
 	// Raft wait without changing the asynchronous ACK retry path.
 	ProposeContext       func(context.Context, []byte) (statemachine.Result, error)
@@ -252,12 +250,7 @@ func (l *DeliveryLedger) applyLocal(mode storage.SyncMode, apply func(*raft.Deli
 	batch := l.db.NewBatch()
 	defer batch.Close() //nolint:errcheck
 	applyStarted := time.Now()
-	var delivery *raft.DeliveryBatch
-	if l.StandaloneReceipts != nil {
-		delivery = l.StandaloneReceipts.NewBatch(l.db, batch)
-	} else {
-		delivery = raft.NewDeliveryBatch(l.db, batch)
-	}
+	delivery := raft.NewDeliveryBatch(l.db, batch)
 	deleted, err := apply(delivery)
 	if err == nil {
 		err = delivery.Flush()
@@ -274,9 +267,6 @@ func (l *DeliveryLedger) applyLocal(mode storage.SyncMode, apply func(*raft.Deli
 	metrics.DeliveryPrepareDurationMs.WithLabelValues(stage + "_commit").Observe(float64(time.Since(commitStarted).Nanoseconds()) / 1e6)
 	if commitErr != nil {
 		return commitErr
-	}
-	if l.StandaloneReceipts != nil {
-		l.StandaloneReceipts.CommitBatch(delivery)
 	}
 	l.CompleteRetryAttempts(delivery.CompletedAttempts())
 	if len(deleted) > 0 {
@@ -299,21 +289,8 @@ func (l *DeliveryLedger) DeleteKeys(keys [][]byte) error {
 	if err := l.backend.DeleteKeys(keys); err != nil {
 		return err
 	}
-	if l.StandaloneReceipts != nil {
-		l.StandaloneReceipts.Delete(keys)
-	}
 	l.RemoveRetryTransports(keys)
 	return nil
-}
-
-// CommitStandalonePublish uses the normal sync commit outside the ledger lock.
-func (l *DeliveryLedger) CommitStandalonePublish(batch storage.Batch, states map[string]*raft.DeliveryState) error {
-	tracked := l.StandaloneReceipts != nil && len(states) > 0 && l.StandaloneReceipts.BeginPublish(states)
-	err := batch.Commit(storage.Sync)
-	if tracked {
-		l.StandaloneReceipts.FinishPublish(states, err == nil)
-	}
-	return err
 }
 
 // ApplySubscription shares the standalone receipt lock with ACK and deletion.

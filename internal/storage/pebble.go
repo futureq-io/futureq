@@ -15,6 +15,7 @@ import (
 
 // Pebble holds an open pebble database and implements storage.DB.
 type Pebble struct {
+	events   *EventCache
 	revision atomic.Uint64
 	topics   topicRevisions
 	empty    pebbleEmptyRanges
@@ -91,7 +92,11 @@ func (p *Pebble) Get(key []byte) ([]byte, io.Closer, error) {
 }
 
 func (p *Pebble) NewBatch() Batch {
-	return &pebbleBatch{b: p.db.NewBatch(), revision: &p.revision, topics: &p.topics, empty: &p.empty}
+	batch := &pebbleBatch{b: p.db.NewBatch(), revision: &p.revision, topics: &p.topics, empty: &p.empty}
+	if p.events == nil {
+		return batch
+	}
+	return &eventBatch{Batch: batch, cache: p.events}
 }
 
 // NewIter opens a snapshot internally and returns an iterator scoped to it.
@@ -194,7 +199,11 @@ func (pb *pebbleBatch) Set(key, value []byte) error {
 	return err
 }
 func (pb *pebbleBatch) Delete(key []byte) error {
-	return pb.b.Delete(key, nil)
+	err := pb.b.Delete(key, nil)
+	if err == nil {
+		pb.writes.add(key)
+	}
+	return err
 }
 func (pb *pebbleBatch) Close() error { return pb.b.Close() }
 
@@ -270,6 +279,8 @@ var (
 	_ Batch    = (*pebbleBatch)(nil)
 	_ Iterator = (*pebbleIterator)(nil)
 )
+
+func (p *Pebble) EventCache() *EventCache { return p.events }
 
 func (p *Pebble) CacheRevision() uint64 { return p.revision.Load() }
 

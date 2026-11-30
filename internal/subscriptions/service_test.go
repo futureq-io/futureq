@@ -8,6 +8,7 @@ import (
 
 	"github.com/futureq-io/futureq/internal/config"
 	raft "github.com/futureq-io/futureq/internal/raft/event"
+	"github.com/futureq-io/futureq/internal/repository"
 	"github.com/futureq-io/futureq/internal/storage"
 	"github.com/futureq-io/futureq/pkg/utils"
 	deliverypb "github.com/futureq-io/protocol/proto/go/delivery"
@@ -37,8 +38,9 @@ func putReceipt(t *testing.T, s *Service, id uint64, recipients ...string) []byt
 	require.NoError(t, err)
 	b := s.DB.NewBatch()
 	defer b.Close() //nolint:errcheck
-	require.NoError(t, b.Set(key, []byte("payload")))
-	require.NoError(t, b.Set(raft.DeliveryStateKey(key), receipt))
+	value, err := repository.EncodeStoredEvent([]byte("payload"), receipt)
+	require.NoError(t, err)
+	require.NoError(t, b.Set(key, value))
 	require.NoError(t, b.Commit(storage.Sync))
 	return key
 }
@@ -153,7 +155,12 @@ func TestSubscriptionCleanupPagesAndReconnectRace(t *testing.T) {
 	require.NoError(t, s.Unsubscribe(ctx, "orders", "", "audit"))
 	require.NoError(t, s.Maintain(ctx, time.Now()))
 	require.NoError(t, s.Maintain(ctx, time.Now()))
-	require.NoError(t, s.DB.Scan(&storage.IterOptions{LowerBound: []byte("metadata/delivery/"), UpperBound: []byte("metadata/delivery0")}, func(_, _ []byte) error { t.Fatal("retired receipt survived bounded cleanup"); return nil }))
+	require.NoError(t, s.DB.Scan(nil, func(key, _ []byte) error {
+		if len(key) == utils.EventKeySize {
+			t.Fatal("retired event survived bounded cleanup")
+		}
+		return nil
+	}))
 	current, err := s.Create(ctx, "orders", "workers", "")
 	require.NoError(t, err)
 	_, err = s.Connect(ctx, "orders", "workers", "", "live")

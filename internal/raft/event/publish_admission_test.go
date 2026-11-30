@@ -107,8 +107,6 @@ func TestQuorumAdmissionRejectsWholeBatchWithoutRevertingOtherEntries(t *testing
 	for i, topic := range []string{"orders", "missing"} {
 		_, _, err := db.Get(utils.EventKey(1, utils.TopicHash(topic), 10+uint64(i)))
 		require.ErrorIs(t, err, storage.ErrNotFound)
-		_, _, err = db.Get(DeliveryStateKey(utils.EventKey(1, utils.TopicHash(topic), 10+uint64(i))))
-		require.ErrorIs(t, err, storage.ErrNotFound)
 		state, err := ReadDeliveryState(db, utils.EventKey(1, utils.TopicHash(topic), 20+uint64(i)))
 		require.NoError(t, err)
 		require.NotNil(t, state)

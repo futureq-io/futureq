@@ -76,7 +76,7 @@ func (s *LimitedConsumerSuite) TestFailedFirstChunkCheckRefundsBeforeSend() {
 	s.Require().NotEmpty(hub.DispatchToTopic("orders", &pb.QueueMessage{Topic: "orders", Payload: payload, MaxRetries: new(uint32(0))}, key))
 
 	local := dispatcher.NewDeliveryLedger(a.DB, nil, nil, nil)
-	db := &failedChunkReceiptRead{DB: a.DB, key: raft.DeliveryStateKey(key)}
+	db := &failedChunkReceiptRead{DB: a.DB, key: key}
 	handler := NewConsumerHandler(zap.NewNop(), hub, nil)
 	handler.MaxSendBytes = 1024
 	handler.RetryLedger = dispatcher.NewDeliveryLedger(db, nil, nil, func(raw []byte) (statemachine.Result, error) {

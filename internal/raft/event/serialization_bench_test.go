@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/futureq-io/futureq/internal/config"
+	"github.com/futureq-io/futureq/internal/repository"
 	"github.com/futureq-io/futureq/internal/storage"
 	"github.com/futureq-io/futureq/pkg/utils"
 	"go.uber.org/zap"
@@ -40,7 +41,11 @@ func BenchmarkDeliveryAckOverlay(b *testing.B) {
 			if err := batch.Set(key, []byte("payload")); err != nil {
 				b.Fatal(err)
 			}
-			if err := batch.Set(DeliveryStateKey(key), data); err != nil {
+			value, err := repository.EncodeStoredEvent(nil, data)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := batch.Set(key, value); err != nil {
 				b.Fatal(err)
 			}
 			if err := batch.Commit(storage.NoSync); err != nil {

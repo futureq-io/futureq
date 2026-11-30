@@ -383,7 +383,7 @@ func (s *HubSuite) TestStandaloneEpochDoesNotIgnoreCorruptReceipts() {
 	key := putPipelineEvent(&s.Suite, d, "orders", 1, time.Now().Add(-time.Second).UnixMilli())
 	batch := d.db.NewBatch()
 	defer batch.Close() //nolint:errcheck
-	s.Require().NoError(batch.Set(raft.DeliveryStateKey(key), []byte("invalid receipt")))
+	setStoredReceipt(s.T(), d.db, batch, key, []byte("invalid receipt"))
 	s.Require().NoError(batch.Commit(storage.Sync))
 	s.Require().Error(d.hub.RestoreStandaloneEpoch(d.db))
 	data, err := proto.Marshal(&deliverypb.DeliveryReceipt{Epoch: ^uint64(0)})
@@ -391,7 +391,7 @@ func (s *HubSuite) TestStandaloneEpochDoesNotIgnoreCorruptReceipts() {
 	data = append([]byte{'F', 'Q', 'R', 1}, data...)
 	batch = d.db.NewBatch()
 	defer batch.Close() //nolint:errcheck
-	s.Require().NoError(batch.Set(raft.DeliveryStateKey(key), data))
+	setStoredReceipt(s.T(), d.db, batch, key, data)
 	s.Require().NoError(batch.Commit(storage.Sync))
 	s.Require().ErrorContains(d.hub.RestoreStandaloneEpoch(d.db), "exhausted")
 }

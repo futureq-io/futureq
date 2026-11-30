@@ -2,8 +2,7 @@
 package subscriptions
 
 import (
-	"github.com/futureq-io/futureq/pkg/utils"
-
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,7 +10,9 @@ import (
 	"time"
 
 	raft "github.com/futureq-io/futureq/internal/raft/event"
+	"github.com/futureq-io/futureq/internal/repository"
 	"github.com/futureq-io/futureq/internal/storage"
+	"github.com/futureq-io/futureq/pkg/utils"
 	deliverypb "github.com/futureq-io/protocol/proto/go/delivery"
 	"github.com/futureq-io/stormoar/v4/statemachine"
 	"github.com/google/uuid"
@@ -219,8 +220,10 @@ func nextPage(db storage.DB, prefix []byte, cursor *[]byte, visit func([]byte, [
 	if len(*cursor) > 0 {
 		lower = *cursor
 	}
-	upper := append([]byte(nil), prefix...)
-	upper[len(upper)-1]++
+	upper := bytes.Clone(prefix)
+	if len(upper) > 0 {
+		upper[len(upper)-1]++
+	}
 	iter, err := db.NewIter(&storage.IterOptions{LowerBound: lower, UpperBound: upper})
 	if err != nil {
 		return err
@@ -286,12 +289,15 @@ func (s *Service) Maintain(ctx context.Context, now time.Time) error {
 		return err
 	}
 	var keys [][]byte
-	prefix := []byte("metadata/delivery/")
-	err = nextPage(s.DB, prefix, &s.cleanupCursor, func(key, data []byte) error {
-		if len(key) != len(prefix)+utils.EventKeySize {
+	err = nextPage(s.DB, nil, &s.cleanupCursor, func(key, data []byte) error {
+		if len(key) != utils.EventKeySize {
 			return nil
 		}
-		state, err := raft.UnmarshalDeliveryState(data)
+		_, receipt, err := repository.SplitStoredEvent(data)
+		if err != nil || len(receipt) == 0 {
+			return err
+		}
+		state, err := raft.UnmarshalDeliveryState(receipt)
 		if err != nil {
 			return err
 		}
@@ -304,7 +310,7 @@ func (s *Service) Maintain(ctx context.Context, now time.Time) error {
 				return err
 			}
 			if record != nil && !record.Active {
-				keys = append(keys, append([]byte(nil), key[len(prefix):]...))
+				keys = append(keys, bytes.Clone(key))
 				break
 			}
 		}

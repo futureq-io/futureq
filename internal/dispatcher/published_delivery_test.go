@@ -12,6 +12,7 @@ import (
 
 	"github.com/futureq-io/futureq/internal/metrics"
 	raft "github.com/futureq-io/futureq/internal/raft/event"
+	"github.com/futureq-io/futureq/internal/repository"
 	"github.com/futureq-io/futureq/internal/storage"
 	"github.com/futureq-io/futureq/internal/subscriptions"
 	"github.com/futureq-io/futureq/pkg/raft/metadata"
@@ -34,6 +35,26 @@ func TestPublishedDeliverySuite(t *testing.T) {
 	suite.Run(t, new(PublishedDeliverySuite))
 }
 
+func setStoredReceipt(t testing.TB, db storage.DB, batch storage.Batch, key, receipt []byte) {
+	t.Helper()
+	value, closer, err := db.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer.Close()
+	message, _, err := repository.SplitStoredEvent(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, err = repository.EncodeStoredEvent(message, receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Set(key, value); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func putPublishedEvent(s *suite.Suite, d *Dispatcher, id uint64, due int64, names []string) []byte {
 	s.T().Helper()
 	msg, err := proto.Marshal(&storagepb.StoredMessage{Topic: "orders", Payload: []byte("payload"), EnqueuedAtUnixMs: due})
@@ -43,8 +64,9 @@ func putPublishedEvent(s *suite.Suite, d *Dispatcher, id uint64, due int64, name
 	s.Require().NoError(err)
 	b := d.db.NewBatch()
 	defer b.Close() //nolint:errcheck
-	s.Require().NoError(b.Set(key, msg))
-	s.Require().NoError(b.Set(raft.DeliveryStateKey(key), receipt))
+	value, err := repository.EncodeStoredEvent(msg, receipt)
+	s.Require().NoError(err)
+	s.Require().NoError(b.Set(key, value))
 	s.Require().NoError(b.Commit(storage.Sync))
 	return key
 }
@@ -416,18 +438,23 @@ type publishedReceiptReadDB struct {
 }
 
 func (db *publishedReceiptReadDB) Get(key []byte) ([]byte, io.Closer, error) {
-	if bytes.HasPrefix(key, []byte("metadata/delivery/")) {
+	if len(key) == utils.EventKeySize {
 		db.reads++
 	}
 	return db.DB.Get(key)
 }
 
-func (s *PublishedDeliverySuite) TestPublishedDispatchReadsCurrentReceiptOnce() {
+func (db *publishedReceiptReadDB) EventCache() *storage.EventCache {
+	return storage.EventCacheFor(db.DB)
+}
+
+func (s *PublishedDeliverySuite) TestPublishedDispatchReusesScannedReceiptUntilEventChanges() {
 	for _, mode := range []string{"pending", "acknowledged", "unbound"} {
 		s.Run(mode, func() {
 			d, ledger := newPreloadTest(&s.Suite, "pebble")
 			d.PrepareBatch = nil
 			d.PublishedReceipts = true
+			storage.ConfigureEventCache(d.db, d.PreloadMaxMessages)
 			ch := make(chan *pb.QueueMessage, 1)
 			d.hub.Register("local", "orders", "workers", ch)
 			now := time.Now().UnixMilli()
@@ -441,7 +468,7 @@ func (s *PublishedDeliverySuite) TestPublishedDispatchReadsCurrentReceiptOnce() 
 				receipt, err := raft.MarshalPublishReceipt(epoch, []string{"g:workers", "g:offline"})
 				s.Require().NoError(err)
 				batch := d.db.NewBatch()
-				s.Require().NoError(batch.Set(raft.DeliveryStateKey(key), receipt))
+				setStoredReceipt(s.T(), d.db, batch, key, receipt)
 				s.Require().NoError(batch.Commit(storage.NoSync))
 				s.Require().NoError(batch.Close())
 			}
@@ -449,15 +476,16 @@ func (s *PublishedDeliverySuite) TestPublishedDispatchReadsCurrentReceiptOnce() 
 			chunk := d.collectScheduledTopic("orders", now)
 			s.Require().Len(chunk.items, 1)
 			observed := &publishedReceiptReadDB{DB: d.db}
-			d.db = observed
+			d.db, ledger.db = observed, observed
 			states, err := d.prepareChunk(context.Background(), chunk)
 			s.Require().NoError(err)
 			s.Require().Zero(observed.reads)
+			putPipelineEvent(&s.Suite, d, "unrelated", 100, now-1000)
 			if mode == "acknowledged" {
 				s.Require().NoError(ledger.Acknowledge([]raft.DeliveryAck{{Key: key, Recipient: "g:workers"}}))
 			}
 			sent := d.deliverChunk(chunk, states)
-			s.Require().Equal(1, observed.reads)
+			s.Require().Zero(observed.reads, "the current per-event cache supplies dispatch and ACK apply")
 			if mode == "pending" {
 				s.Require().Equal(1, sent)
 				s.Require().Len(ch, 1)
@@ -468,6 +496,65 @@ func (s *PublishedDeliverySuite) TestPublishedDispatchReadsCurrentReceiptOnce() 
 			}
 		})
 	}
+}
+
+func (s *PublishedDeliverySuite) TestPublishedAcknowledgementsReuseSentEvent() {
+	for _, engine := range []string{"pebble", "bolt"} {
+		s.Run(engine, func() {
+			d, ledger := newPreloadTest(&s.Suite, engine)
+			d.PrepareBatch = nil
+			d.PublishedReceipts = true
+			storage.ConfigureEventCache(d.db, d.PreloadMaxMessages)
+			a, b := make(chan *pb.QueueMessage, 1), make(chan *pb.QueueMessage, 1)
+			d.hub.Register("worker-a", "orders", "a", a)
+			d.hub.Register("worker-b", "orders", "b", b)
+			now := time.Now().UnixMilli()
+			key := putPublishedEvent(&s.Suite, d, 1, now-1000, []string{"g:a", "g:b"})
+			observed := &publishedReceiptReadDB{DB: d.db}
+			d.db, ledger.db = observed, observed
+			s.Require().Equal(1, d.dispatchAll())
+			s.Require().True(d.hub.BeginSend("worker-a", <-a))
+			s.Require().True(d.hub.BeginSend("worker-b", <-b))
+
+			s.Require().NoError(ledger.Acknowledge([]raft.DeliveryAck{{Key: key, Recipient: "g:a"}}))
+			s.Require().Zero(observed.reads)
+			value, closer, err := observed.DB.Get(key)
+			s.Require().NoError(err)
+			body, _, err := repository.SplitStoredEvent(value)
+			s.Require().NoError(err)
+			var stored storagepb.StoredMessage
+			s.Require().NoError(proto.Unmarshal(body, &stored))
+			s.Require().NoError(closer.Close())
+			s.Require().Equal([]byte("payload"), stored.Payload)
+			state, err := raft.ReadDeliveryState(observed.DB, key)
+			s.Require().NoError(err)
+			s.Require().False(state.Needs("g:a"))
+			s.Require().True(state.Needs("g:b"))
+
+			s.Require().NoError(ledger.Acknowledge([]raft.DeliveryAck{{Key: key, Recipient: "g:b"}}))
+			s.Require().Zero(observed.reads, "the final ACK never loads or copies the stored payload")
+			_, _, err = observed.DB.Get(key)
+			s.Require().ErrorIs(err, storage.ErrNotFound)
+		})
+	}
+}
+
+func (s *PublishedDeliverySuite) TestPublishedBufferedSendRechecksOnlyItsRecipient() {
+	d, ledger := newPreloadTest(&s.Suite, "pebble")
+	d.PrepareBatch = nil
+	d.PublishedReceipts = true
+	storage.ConfigureEventCache(d.db, d.PreloadMaxMessages)
+	a, b := make(chan *pb.QueueMessage, 1), make(chan *pb.QueueMessage, 1)
+	d.hub.Register("worker-a", "orders", "a", a)
+	d.hub.Register("worker-b", "orders", "b", b)
+	key := putPublishedEvent(&s.Suite, d, 1, time.Now().Add(-time.Second).UnixMilli(), []string{"g:a", "g:b"})
+	observed := &publishedReceiptReadDB{DB: d.db}
+	d.db, ledger.db = observed, observed
+	s.Require().Equal(1, d.dispatchAll())
+	s.Require().NoError(ledger.Acknowledge([]raft.DeliveryAck{{Key: key, Recipient: "g:a"}}))
+	s.Require().False(d.hub.BeginSend("worker-a", <-a), "a committed ACK fences a buffered delivery")
+	s.Require().True(d.hub.BeginSend("worker-b", <-b), "another recipient still needs the event")
+	s.Require().Zero(observed.reads)
 }
 
 func (s *PublishedDeliverySuite) TestPublishedDispatchReportsReceiptReadFailureAndContinues() {
@@ -483,8 +570,15 @@ func (s *PublishedDeliverySuite) TestPublishedDispatchReportsReceiptReadFailureA
 	receipt, err := raft.MarshalPublishReceipt(d.hub.InterestView("orders").Epoch, []string{"g:workers"})
 	s.Require().NoError(err)
 	batch := d.db.NewBatch()
-	s.Require().NoError(batch.Set(raft.DeliveryStateKey(corruptKey), []byte("corrupt receipt")))
-	s.Require().NoError(batch.Set(raft.DeliveryStateKey(healthyKey), receipt))
+	setStoredReceipt(s.T(), d.db, batch, corruptKey, receipt)
+	setStoredReceipt(s.T(), d.db, batch, healthyKey, receipt)
+	s.Require().NoError(batch.Commit(storage.NoSync))
+	s.Require().NoError(batch.Close())
+
+	chunk := d.collectScheduledTopic("orders", now)
+	s.Require().Len(chunk.items, 3)
+	batch = d.db.NewBatch()
+	setStoredReceipt(s.T(), d.db, batch, corruptKey, []byte("corrupt receipt"))
 	s.Require().NoError(batch.Commit(storage.NoSync))
 	s.Require().NoError(batch.Close())
 
@@ -492,7 +586,7 @@ func (s *PublishedDeliverySuite) TestPublishedDispatchReportsReceiptReadFailureA
 	var before, after, hitsBefore, hitsAfter dto.Metric
 	s.Require().NoError(counter.Write(&before))
 	s.Require().NoError(metrics.DeliveryManifestHitsTotal.Write(&hitsBefore))
-	s.Require().Equal(1, d.dispatchTopic("orders", now))
+	s.Require().Equal(1, d.deliverChunk(chunk, nil))
 	s.Require().NoError(counter.Write(&after))
 	s.Require().NoError(metrics.DeliveryManifestHitsTotal.Write(&hitsAfter))
 	s.Require().Equal(before.GetCounter().GetValue()+1, after.GetCounter().GetValue())
@@ -514,61 +608,26 @@ func (db slowPublishedReadDB) Get(key []byte) ([]byte, io.Closer, error) {
 	return db.DB.Get(key)
 }
 
-func (s *PublishedDeliverySuite) TestPublishedReceiptUsesRemainingValidationBudget() {
-	for _, slowRead := range []string{"preparation_payload", "delivery_payload", "receipt"} {
-		s.Run(slowRead, func() {
-			d, _ := newPreloadTest(&s.Suite, "pebble")
-			d.PrepareBatch = nil
-			d.PublishedReceipts = true
-			d.Limits.ValidationTimeout = 20 * time.Millisecond
-			messages := make(chan *pb.QueueMessage, 1)
-			d.hub.Register("local", "orders", "workers", messages)
-			now := time.Now().UnixMilli()
-			key := putPipelineEvent(&s.Suite, d, "orders", 1, now-1000)
-			next := putPipelineEvent(&s.Suite, d, "orders", 2, now-999)
-			receiptKey := raft.DeliveryStateKey(key)
-			receipt, err := raft.MarshalPublishReceipt(d.hub.InterestView("orders").Epoch, []string{"g:workers"})
-			s.Require().NoError(err)
-			batch := d.db.NewBatch()
-			s.Require().NoError(batch.Set(receiptKey, receipt))
-			s.Require().NoError(batch.Set(raft.DeliveryStateKey(next), receipt))
-			s.Require().NoError(batch.Commit(storage.NoSync))
-			s.Require().NoError(batch.Close())
-			chunk := d.collectScheduledTopic("orders", now)
-			s.Require().Len(chunk.items, 2)
+func (s *PublishedDeliverySuite) TestPublishedReadUsesRemainingValidationBudget() {
+	d, _ := newPreloadTest(&s.Suite, "pebble")
+	d.PrepareBatch = nil
+	d.PublishedReceipts = true
+	d.Limits.ValidationTimeout = 20 * time.Millisecond
+	messages := make(chan *pb.QueueMessage, 2)
+	d.hub.Register("local", "orders", "workers", messages)
+	now := time.Now().UnixMilli()
+	key := putPublishedEvent(&s.Suite, d, 1, now-1000, []string{"g:workers"})
+	putPublishedEvent(&s.Suite, d, 2, now-999, []string{"g:workers"})
+	chunk := d.collectScheduledTopic("orders", now)
+	s.Require().Len(chunk.items, 2)
 
-			delayKey := key
-			if slowRead == "receipt" {
-				delayKey = receiptKey
-			} else {
-				delete(chunk.payloads, string(key))
-			}
-			observed := &publishedReceiptReadDB{DB: slowPublishedReadDB{DB: d.db, key: delayKey, delay: 40 * time.Millisecond}}
-			d.db = observed
-			switch slowRead {
-			case "preparation_payload":
-				started := time.Now()
-				ctx, cancel := context.WithTimeout(context.Background(), d.Limits.ValidationTimeout)
-				defer cancel()
-				_, err := d.prepareChunk(ctx, chunk)
-				s.Require().ErrorIs(err, context.DeadlineExceeded)
-				chunk.validationTime = time.Since(started)
-			default:
-				chunk.validationTime = 19 * time.Millisecond
-			}
-			sent := d.deliverChunk(chunk, nil)
-			if slowRead == "receipt" {
-				s.Require().Equal(1, sent, "a successful receipt read started within budget")
-				s.Require().Equal(1, observed.reads, "the spent budget prevents reading the second receipt")
-				s.Require().Len(messages, 1)
-				s.Require().Equal(key, (<-messages).DeliveryTag)
-			} else {
-				s.Require().Zero(sent)
-				s.Require().Empty(messages)
-				s.Require().Zero(observed.reads, "expired payload validation must prevent a receipt lookup")
-			}
-		})
-	}
+	observed := &publishedReceiptReadDB{DB: d.db}
+	d.db = slowPublishedReadDB{DB: observed, key: key, delay: 40 * time.Millisecond}
+	chunk.validationTime = 19 * time.Millisecond
+	s.Require().Equal(1, d.deliverChunk(chunk, nil), "the read started within budget")
+	s.Require().Equal(1, observed.reads, "the spent budget prevents reading the second event")
+	s.Require().Len(messages, 1)
+	s.Require().Equal(key, (<-messages).DeliveryTag)
 }
 
 func (s *PublishedDeliverySuite) TestPublishedDispatchProgressesPastSlowOldestReceipt() {
@@ -584,11 +643,11 @@ func (s *PublishedDeliverySuite) TestPublishedDispatchProgressesPastSlowOldestRe
 	receipt, err := raft.MarshalPublishReceipt(d.hub.InterestView("orders").Epoch, []string{"g:workers"})
 	s.Require().NoError(err)
 	batch := d.db.NewBatch()
-	s.Require().NoError(batch.Set(raft.DeliveryStateKey(oldest), receipt))
-	s.Require().NoError(batch.Set(raft.DeliveryStateKey(healthy), receipt))
+	setStoredReceipt(s.T(), d.db, batch, oldest, receipt)
+	setStoredReceipt(s.T(), d.db, batch, healthy, receipt)
 	s.Require().NoError(batch.Commit(storage.NoSync))
 	s.Require().NoError(batch.Close())
-	d.db = slowPublishedReadDB{DB: d.db, key: raft.DeliveryStateKey(oldest), delay: 30 * time.Millisecond}
+	d.db = slowPublishedReadDB{DB: d.db, key: oldest, delay: 30 * time.Millisecond}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

@@ -20,7 +20,6 @@ import (
 	"github.com/futureq-io/futureq/internal/config"
 	"github.com/futureq-io/futureq/internal/dispatcher"
 	"github.com/futureq-io/futureq/internal/metrics"
-	raft "github.com/futureq-io/futureq/internal/raft/event"
 	"github.com/futureq-io/futureq/pkg/log"
 	pb "github.com/futureq-io/protocol/proto/go"
 	"github.com/futureq-io/stormoar/v4/statemachine"
@@ -149,8 +148,6 @@ func startRun(cmd *cobra.Command, _ []string) {
 			defer cancel()
 			return a.NodeHost.SyncPropose(ctx, a.NodeHost.GetNoOPSession(cfg.Cluster.ShardID), cmd)
 		}
-	} else if maxBytes, _ := cfg.Delivery.ReceiptCache.MaxBytes.Bytes(); maxBytes > 0 {
-		ledger.StandaloneReceipts = raft.NewStandaloneReceiptCache(maxBytes, cfg.Delivery.ReceiptCache.MaxEntries)
 	}
 	deleter := dispatcher.NewDeleter(ledger, deleteInterval, logger)
 	deleter.AckQueueCapacity = cfg.Delivery.AckQueueCapacity
@@ -171,9 +168,10 @@ func startRun(cmd *cobra.Command, _ []string) {
 	disp.HeapType = cfg.Delivery.HeapType
 	logger.Info("delivery heap selected", zap.String("heapType", string(disp.HeapType)))
 	disp.TimeBucket = cfg.Delivery.TimeBucket
+	disp.RepairScanInterval = cfg.Delivery.RepairScanInterval
 	disp.DiscoveryWorkers = cfg.Delivery.DiscoveryWorkers
 	disp.ShardWorkers = cfg.Delivery.ShardWorkers
-	if cpus := runtime.GOMAXPROCS(0); cfg.Cluster.Enabled && disp.ShardWorkers > cpus/disp.DiscoveryWorkers {
+	if cpus := runtime.GOMAXPROCS(0); disp.ShardWorkers > cpus/disp.DiscoveryWorkers {
 		logger.Warn("configured discovery and shard worker product exceeds GOMAXPROCS",
 			zap.Int("discoveryWorkers", disp.DiscoveryWorkers), zap.Int("shardWorkers", disp.ShardWorkers), zap.Int("gomaxprocs", cpus))
 	}
@@ -241,6 +239,8 @@ func startRun(cmd *cobra.Command, _ []string) {
 			defer a.ComponentShutdownDone()
 			consumerMetadataLoop(a.Ctx, a, hub, logger)
 		}()
+	} else {
+		hub.EnableStandaloneShardScans()
 	}
 
 	a.RegisterComponentWithShutdown()

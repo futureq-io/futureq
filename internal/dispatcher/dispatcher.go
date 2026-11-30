@@ -15,9 +15,7 @@ import (
 	"github.com/futureq-io/futureq/internal/storage"
 	"github.com/futureq-io/futureq/pkg/utils"
 	pb "github.com/futureq-io/protocol/proto/go"
-	deliverypb "github.com/futureq-io/protocol/proto/go/delivery"
 	"go.uber.org/zap"
-	"google.golang.org/protobuf/proto"
 )
 
 // inFlightEntry tracks a single message that has been sent to a consumer but
@@ -47,7 +45,7 @@ type Dispatcher struct {
 	inFlight        sync.Map // key: string(pebbleKey) → *inFlightEntry
 	// Installed before Run. Cluster reads also refresh the bounded metadata permit.
 	ReadBarrier                func() error
-	PublishedReceipts          bool                                              // read the committed receipt just before enqueueing
+	PublishedReceipts          bool                                              // dispatch directly from the published event
 	PrepareDelivery            func(string, []byte) (*raft.DeliveryState, error) // legacy single-key hook
 	PrepareBatch               func(context.Context, []raft.DeliveryPrepare) (map[string]*raft.DeliveryState, error)
 	ReconcileBatch             func(context.Context, []raft.DeliveryPrepare) (map[string]*raft.DeliveryState, error)
@@ -55,6 +53,7 @@ type Dispatcher struct {
 	Limits                     ScanLimits
 	HeapType                   config.HeapType // installed before Run; changing the heap requires a restart
 	TimeBucket                 time.Duration
+	RepairScanInterval         time.Duration
 	cursors                    map[string]*scanCursor // owned by the scheduler
 	DiscoveryWorkers           int
 	ShardWorkers               int
@@ -86,6 +85,7 @@ func NewDispatcher(
 		HeapType:                   defaults.HeapType,
 		DiscoveryWorkers:           defaults.DiscoveryWorkers,
 		ShardWorkers:               defaults.ShardWorkers,
+		RepairScanInterval:         defaults.RepairScanInterval,
 		PreloadScanIdleMaxInterval: defaults.PreloadScanIdleMaxInterval,
 		db:                         db,
 		hub:                        hub,
@@ -239,6 +239,7 @@ func (d *Dispatcher) newDiscoveryScanner() discoveryScanner {
 		deleter:               d.deleter,
 		logger:                d.logger,
 		timeBucket:            d.TimeBucket,
+		repairScanInterval:    d.RepairScanInterval,
 		limits:                d.Limits,
 		lookahead:             d.PreloadLookahead,
 		maintenanceRecipients: d.MaintenanceRecipients,
@@ -270,6 +271,9 @@ func (d *Dispatcher) forgetCursor(topic string) {
 }
 
 func (d *Dispatcher) prepareChunk(ctx context.Context, chunk deliveryChunk) (map[string]*raft.DeliveryState, error) {
+	if d.PublishedReceipts && !chunk.maintenance {
+		return nil, ctx.Err() // published events are validated at enqueue
+	}
 	if !chunk.maintenance {
 		items := make([]raft.DeliveryPrepare, 0, len(chunk.items))
 		for _, item := range chunk.items {
@@ -305,9 +309,6 @@ func (d *Dispatcher) prepareChunk(ctx context.Context, chunk deliveryChunk) (map
 		}
 		chunk.items = items
 	}
-	if d.PublishedReceipts && !chunk.maintenance {
-		return nil, ctx.Err() // validate the receipt immediately before enqueueing
-	}
 	if len(chunk.items) == 0 {
 		return nil, nil
 	}
@@ -342,6 +343,10 @@ func (d *Dispatcher) deliverChunk(chunk deliveryChunk, states map[string]*raft.D
 	}()
 	preparedReceipts := d.PrepareBatch != nil || d.PrepareDelivery != nil
 	usesReceipts := d.PublishedReceipts || preparedReceipts
+	var events *storage.EventCache
+	if d.PublishedReceipts {
+		events = storage.EventCacheFor(d.db)
+	}
 	validationTime := chunk.validationTime
 	var receiptReadTime time.Duration
 	if d.PublishedReceipts {
@@ -370,60 +375,79 @@ func (d *Dispatcher) deliverChunk(chunk deliveryChunk, states map[string]*raft.D
 		}
 		payload := chunk.payloads[string(item.Key)]
 		msg := payload.message
-		// Receipt-backed delivery can reuse immutable payload bytes. Adapters
-		// without a delivery ledger still need a Get to check existence.
-		if msg != nil && usesReceipts {
+		now := time.Now().UnixMilli()
+		if msg != nil && isExpired(msg, now) {
+			d.deleter.MarkExpired(item.Key, chunk.topic, "dispatcher")
+			continue
+		}
+		current := payload.receipt
+		var err error
+		var readStarted time.Time
+		var version *storage.EventVersion
+		if events != nil {
+			var value []byte
+			var hit bool
+			started := time.Now()
+			value, version, hit, err = events.Load(d.db, item.Key)
+			if !hit {
+				readStarted = started
+			}
+			if err == nil {
+				switch {
+				case version == payload.version && msg != nil:
+					metrics.DeliveryPayloadCacheTotal.WithLabelValues("cache").Inc()
+				case msg != nil:
+					metrics.DeliveryPayloadCacheTotal.WithLabelValues("cache").Inc()
+					current, err = raft.DeliveryStateFromEvent(value)
+				default:
+					metrics.DeliveryPayloadCacheTotal.WithLabelValues("fallback").Inc()
+					if !hit {
+						metrics.DeliveryPayloadReadsTotal.Inc()
+					}
+					payload, err = decodePayload(value, "delivery")
+					msg, current = payload.message, payload.receipt
+				}
+			}
+		} else if msg != nil && usesReceipts {
 			metrics.DeliveryPayloadCacheTotal.WithLabelValues("cache").Inc()
+			revision, tracked := eventRevision(d.db)
+			if !d.PublishedReceipts || !tracked || !payload.tracked || revision != payload.revision {
+				readStarted = time.Now()
+				current, err = raft.ReadDeliveryState(d.db, item.Key)
+			}
 		} else {
 			metrics.DeliveryPayloadCacheTotal.WithLabelValues("fallback").Inc()
 			metrics.DeliveryPayloadReadsTotal.Inc()
-			started := time.Now()
-			refreshed, err := d.readPayload(item.Key, "delivery")
-			validationTime += time.Since(started)
-			if errors.Is(err, storage.ErrNotFound) {
-				continue
-			}
-			if err != nil {
-				d.logger.Warn("prepared payload read failed", zap.Error(err))
-				continue
-			}
-			msg = refreshed.message
-			if msg == nil {
-				continue
-			}
+			readStarted = time.Now()
+			payload, err = d.readPayload(item.Key, "delivery")
+			msg, current = payload.message, payload.receipt
 		}
-		// Receipt existence and ACK bits remain authoritative after preparation. A
-		// snapshot can replace receipts while retaining the same event key.
+		if !readStarted.IsZero() {
+			elapsed := time.Since(readStarted)
+			validationTime += elapsed
+			receiptReadTime += elapsed
+		}
+		if errors.Is(err, storage.ErrNotFound) || errors.Is(err, storage.ErrEventUpdating) {
+			continue
+		}
+		if err != nil {
+			metrics.DeliveryRejectedTotal.WithLabelValues("receipt_read").Inc()
+			d.logger.Warn("stored event read failed", zap.Error(err))
+			continue
+		}
+		if msg == nil {
+			continue
+		}
 		if usesReceipts {
-			var readStarted time.Time
-			if d.PublishedReceipts {
-				if validationTime >= d.Limits.ValidationTimeout {
-					break
-				}
-				readStarted = time.Now()
-			}
-			current, err := raft.ReadDeliveryState(d.db, item.Key)
-			if d.PublishedReceipts {
-				elapsed := time.Since(readStarted)
-				validationTime += elapsed
-				receiptReadTime += elapsed
-			}
-			if err != nil {
-				metrics.DeliveryRejectedTotal.WithLabelValues("receipt_read").Inc()
-				continue
-			}
 			if current == nil || (!current.PublishBound && (d.PublishedReceipts || current.Epoch != item.Epoch)) {
 				continue
 			}
+			manifest = current
 			if d.PublishedReceipts {
-				// The budget gates new reads. Finish delivery checks for a receipt
-				// already read so a slow oldest message cannot stall the topic.
 				metrics.DeliveryManifestHitsTotal.Inc()
 			}
-			manifest = current
 		}
-
-		now := time.Now().UnixMilli()
+		now = time.Now().UnixMilli()
 		if isExpired(msg, now) {
 			d.deleter.MarkExpired(item.Key, chunk.topic, "dispatcher")
 			continue
@@ -435,7 +459,15 @@ func (d *Dispatcher) deliverChunk(chunk deliveryChunk, states map[string]*raft.D
 		if chunk.generation != nil && !chunk.generation.Load() {
 			break
 		}
-		sentTo := d.hub.DispatchPrepared(chunk.topic, queued, item.Key, manifest)
+		var sentTo []string
+		if events == nil {
+			sentTo = d.hub.DispatchPrepared(chunk.topic, queued, item.Key, manifest)
+		} else {
+			events.WithCurrent(item.Key, version, func() {
+				event := &queuedEvent{cache: events, db: d.db, version: version}
+				sentTo = d.hub.dispatchPrepared(chunk.topic, queued, item.Key, manifest, event)
+			})
+		}
 		if len(sentTo) == 0 {
 			continue
 		}
@@ -472,22 +504,14 @@ func needsPreparationBarrier(states map[string]*raft.DeliveryState) bool {
 	return false
 }
 
-// readPayload loads a message when discovery supplied no cached payload.
-// Event keys identify immutable message bytes for their entire lifetime,
-// including replay and snapshot recovery. Receipts determine eligibility.
-// Malformed values return an empty payload; storage failures return an error.
+// readPayload loads the message and its receipt in one storage read.
 func (d *Dispatcher) readPayload(key []byte, stage string) (cachedPayload, error) {
 	value, closer, err := d.db.Get(key)
 	if err != nil {
 		return cachedPayload{}, err
 	}
 	defer closer.Close() //nolint:errcheck
-	msg := &deliverypb.StoredDeliveryMessage{}
-	metrics.DeliveryPayloadDecodesTotal.WithLabelValues(stage).Inc()
-	if (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(value, msg) != nil {
-		return cachedPayload{}, nil
-	}
-	return cachedPayload{message: msg}, nil
+	return decodePayload(value, stage)
 }
 
 // collectScheduledTopic alternates cached chunks with live due scans. Even a
@@ -658,23 +682,26 @@ func (d *Dispatcher) releaseReady(topic string, p *topicPreload) {
 // ready heap deadline or another topic's scan from being scheduled. Concurrent
 // scans of a topic own disjoint shards and independent cursors.
 type discoveryJob struct {
-	revision              uint64
-	shardRevisions        *storage.TopicRevisionSnapshot
-	repairGeneration      uint64
-	assigned              map[[utils.EventKeySize]byte]bool // immutable, bounded delivery batch
-	topic                 string
-	owner                 *topicPreload
-	cursor                scanCursor
-	futureAfter           []byte
-	futureSlots, dueSlots int
-	shardLane             int
-	shards                *shardScanRange
-	examined, bytes       int
-	source                storage.IteratorSource
-	now                   int64
-	probeLayouts          bool
-	tracksRevision        bool
-	payloadAdmission      scanPayloadAdmission
+	revision               uint64
+	shardRevisions         *storage.TopicRevisionSnapshot
+	repairGeneration       uint64
+	assigned               map[[utils.EventKeySize]byte]bool // immutable, bounded delivery batch
+	topic                  string
+	owner                  *topicPreload
+	cursor                 scanCursor
+	futureAfter            []byte
+	futureSlots, dueSlots  int
+	shardLane              int
+	shards                 *shardScanRange
+	examined, bytes        int
+	source                 storage.IteratorSource
+	now                    int64
+	probeLayouts           bool
+	tracksRevision         bool
+	snapshotRevision       uint64
+	sharedSnapshot         bool
+	tracksSnapshotRevision bool
+	payloadAdmission       scanPayloadAdmission
 }
 
 func (job discoveryJob) laneIdle(lane *shardScanState, dueBucket uint64) bool {
@@ -740,6 +767,7 @@ func (d *Dispatcher) discover(job discoveryJob) discoveryResult {
 	scanner.checkPrepareSize = false
 	scanner.skipKeys = func(key [utils.EventKeySize]byte) bool { return job.assigned[key] || job.owner.hasKey(key) }
 	scanner.shards, scanner.source = job.shards, job.source
+	scanner.snapshotRevision, scanner.sharedSnapshot, scanner.tracksSnapshotRevision = job.snapshotRevision, job.sharedSnapshot, job.tracksSnapshotRevision
 	scanner.revision, scanner.tracksRevision = job.revision, job.tracksRevision
 	scanner.shardRevisions = job.shardRevisions
 	scanner.payload = job.payloadAdmission
@@ -1392,6 +1420,7 @@ func (d *Dispatcher) runDiscoveryPass(ctx context.Context, jobs []discoveryJob, 
 	var source storage.IteratorSource = d.db
 	snapshots, canShareSnapshot := d.db.(storage.IteratorSnapshotter)
 	sharedSnapshot := len(jobs) > 1 && canShareSnapshot
+	revision, tracked := eventRevision(d.db)
 	if sharedSnapshot {
 		snapshot := snapshots.NewIteratorSnapshot()
 		defer func() {
@@ -1426,6 +1455,7 @@ func (d *Dispatcher) runDiscoveryPass(ctx context.Context, jobs []discoveryJob, 
 		if !sharedSnapshot && !admission.awaitTurn() {
 			return
 		}
+		job.snapshotRevision, job.sharedSnapshot, job.tracksSnapshotRevision = revision, sharedSnapshot, tracked
 		job.source, job.now = source, now
 		job.payloadAdmission = admission
 		result := d.discover(job)
