@@ -237,6 +237,8 @@ type Hub struct {
 	assignmentEpoch uint64
 	inFlightTimeout time.Duration
 
+	standaloneShardScans bool
+
 	// topics: topic → *TopicSubscription
 	topics map[string]*TopicSubscription
 
@@ -279,6 +281,14 @@ func (h *Hub) SetLocalReplica(nodeID uint64) {
 	h.deliveryMu.Lock()
 	defer h.deliveryMu.Unlock()
 	h.localReplica = nodeID
+	h.assignmentEpoch++
+}
+
+// EnableStandaloneShardScans lets local consumers read all virtual shards.
+func (h *Hub) EnableStandaloneShardScans() {
+	h.deliveryMu.Lock()
+	defer h.deliveryMu.Unlock()
+	h.standaloneShardScans = true
 	h.assignmentEpoch++
 }
 
@@ -852,13 +862,14 @@ type localGroup struct {
 // used to filter a chunk. Queueing still validates the live epoch under the
 // rebalance lock; this view is never itself a delivery permit.
 type InterestView struct {
-	Epoch           uint64
-	Active          bool
-	Recipients      []string
-	groups          []localGroup
-	universal       []*ConsumerEntry
-	sharded         bool
-	assignmentEpoch uint64
+	Epoch                uint64
+	Active               bool
+	Recipients           []string
+	groups               []localGroup
+	universal            []*ConsumerEntry
+	sharded              bool
+	standaloneShardScans bool
+	assignmentEpoch      uint64
 }
 
 func (h *Hub) SetDeliveryView(source func(string) metadata.TopicDeliveryView) {
@@ -883,7 +894,10 @@ func (h *Hub) InterestView(topic string) InterestView {
 		}
 		return InterestView{}
 	}
-	view := InterestView{Active: true, Epoch: h.registryEpoch, sharded: h.localReplica != 0, assignmentEpoch: h.assignmentEpoch}
+	view := InterestView{
+		Active: true, Epoch: h.registryEpoch, assignmentEpoch: h.assignmentEpoch,
+		sharded: h.localReplica != 0 || h.standaloneShardScans, standaloneShardScans: h.standaloneShardScans,
+	}
 	var global metadata.TopicDeliveryView
 	if h.deliveryView != nil {
 		global = h.deliveryView(topic)
@@ -909,7 +923,7 @@ func (h *Hub) InterestView(topic string) InterestView {
 		if (h.deliveryView != nil || h.groupMembers != nil) && len(entry.members) == 0 {
 			continue
 		}
-		if view.sharded {
+		if h.localReplica != 0 {
 			entry.replica = describeReplica(entry.members, h.localReplica, distribution)
 			entry.local = entry.replica.localWorkers(entry.members, consumers)
 		}
@@ -977,11 +991,12 @@ func (group localGroup) owner(slot, count int, key []byte) *ConsumerEntry {
 // ownedShardSlots returns the union of local group ranges for the requested layouts.
 func (v InterestView) ownedShardSlots(layouts int) shardSlotRanges {
 	var owned shardSlotRanges
+	allShards := len(v.universal) != 0 || (v.standaloneShardScans && len(v.groups) != 0)
 	for count := 1; count <= utils.MaxVirtualShards; count *= 2 {
 		if layouts&count == 0 {
 			continue
 		}
-		if len(v.universal) != 0 {
+		if allShards {
 			owned = append(owned, shardSlotRange{count, 2 * count})
 			continue
 		}

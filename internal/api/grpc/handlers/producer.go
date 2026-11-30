@@ -405,10 +405,11 @@ func waitForLeaderAck(ctx context.Context, persisted <-chan struct{}, applied <-
 func (ph *ProducerHandler) processStandaloneBatch(batch *pb.PublishBatch, nowMs int64, receipts map[string][]byte) error {
 	b := app.A.DB.NewBatch()
 	defer func() { _ = b.Close() }()
+	events := app.A.Repositories.Events
+	shardCount := app.A.Config().Storage.VirtualShards
 
 	if err := ph.marshalMessages(batch, nowMs, func(data *storagepb.StoredMessage) error {
-		events := app.A.Repositories.Events
-		_, err := events.StoreWithBatch(b, events.NextID(), data, receipts[data.Topic])
+		_, err := events.StoreWithBatch(b, events.NextID(), data, receipts[data.Topic], shardCount)
 		return err
 	}); err != nil {
 		return err
