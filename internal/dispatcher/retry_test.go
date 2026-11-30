@@ -1429,7 +1429,7 @@ func (s *RetryExpirySuite) TestReceivedACKSurvivesExpiryWhileOutcomeWorkersAreBl
 		target := &deliverypb.DeliveryAttemptTarget{
 			Key: key, Recipient: "g:workers", Token: bytes.Repeat([]byte{byte(i + 1)}, raft.AttemptTokenSize), DeadlineMs: 110,
 		}
-		_, err := ledger.ApplyRetry(&deliverypb.RetryCommand{
+		_, err = ledger.ApplyRetry(&deliverypb.RetryCommand{
 			Operation: deliverypb.RetryCommand_START, NowMs: 100, Attempts: []*deliverypb.DeliveryAttemptTarget{target},
 		})
 		s.Require().NoError(err)
