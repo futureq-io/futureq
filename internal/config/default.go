@@ -55,6 +55,7 @@ var defaultConfig = Config{
 		ConsumerQueueSize:          1024,
 		TimeBucket:                 time.Millisecond,
 		DispatchPollInterval:       5 * time.Millisecond,
+		RepairScanInterval:         5 * time.Millisecond,
 		PreloadLookahead:           0,
 		PreloadMaxMessages:         512,
 		InFlightTimeout:            5 * time.Second,

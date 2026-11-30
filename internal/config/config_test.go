@@ -192,6 +192,28 @@ func (s *ConfigSuite) TestShardWorkerConfiguration() {
 	s.Require().ErrorContains(err, "delivery.shardWorkers")
 }
 
+func (s *ConfigSuite) TestRepairScanIntervalConfiguration() {
+	cfg, err := Load("")
+	s.Require().NoError(err)
+	s.Equal(5*time.Millisecond, cfg.Delivery.RepairScanInterval)
+
+	path := s.writeConfig("delivery:\n  repairScanInterval: 20ms\n")
+	cfg, err = Load(path)
+	s.Require().NoError(err)
+	s.Equal(20*time.Millisecond, cfg.Delivery.RepairScanInterval)
+
+	s.T().Setenv("FUTUREQ_DELIVERY_REPAIRSCANINTERVAL", "40ms")
+	cfg, err = Load(path)
+	s.Require().NoError(err)
+	s.Equal(40*time.Millisecond, cfg.Delivery.RepairScanInterval)
+
+	for _, value := range []string{"0s", "-1ms"} {
+		s.T().Setenv("FUTUREQ_DELIVERY_REPAIRSCANINTERVAL", value)
+		_, err = Load(path)
+		s.Require().ErrorContains(err, "delivery.repairScanInterval must be positive")
+	}
+}
+
 func (s *ConfigSuite) TestInvalidEnvironmentValueFails() {
 	s.T().Setenv("FUTUREQ_CLUSTER_NODEID", "not-a-number")
 	_, err := Load("")

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"runtime"
@@ -96,6 +97,74 @@ func (s *DBContractSuite) TestEventCacheFencesCommitAndKeepsOtherKeysCurrent() {
 	require.NoError(batch.Commit(Sync))
 	require.Equal([]byte("new"), cache.Lookup(key))
 	cache.WithCurrent(key, retryVersion, func() { s.Fail("used a receipt replaced by commit") })
+}
+
+func (s *DBContractSuite) TestEventCacheAdmitsSnapshotAfterUnrelatedWrite() {
+	ConfigureEventCache(s.db, 4*runtime.GOMAXPROCS(0))
+	cache := EventCacheFor(s.db)
+	require := s.Require()
+	key := utils.EventKey(1, 2, 0)
+	shard := cache.shard([utils.EventKeySize]byte(key))
+	slot := shard.writeSlot([utils.EventKeySize]byte(key))
+	stride := uint64(len(cache.shards))
+	var unrelated, collision []byte
+	for id := stride; unrelated == nil || collision == nil; id += stride {
+		candidate := utils.EventKey(1, 2, id)
+		if shard.writeSlot([utils.EventKeySize]byte(candidate)) == slot {
+			collision = candidate
+		} else {
+			unrelated = candidate
+		}
+	}
+	batch := s.db.NewBatch()
+	require.NoError(batch.Set(key, []byte("receipt")))
+	require.NoError(batch.Commit(Sync))
+	require.NoError(batch.Close())
+	snapshotRevision := cache.Revision()
+	value, closer, err := s.db.Get(key)
+	require.NoError(err)
+	value = bytes.Clone(value)
+	require.NoError(closer.Close())
+
+	batch = s.db.NewBatch()
+	require.NoError(batch.Set(unrelated, []byte("other receipt")))
+	require.NoError(batch.Commit(Sync))
+	require.NoError(batch.Close())
+	version := cache.Observe(key, value, snapshotRevision)
+	require.NotNil(version, "an unrelated write in the same cache shard keeps the observation usable")
+	_, currentVersion, hit, err := cache.Load(s.db, key)
+	require.NoError(err)
+	require.True(hit)
+	require.Same(version, currentVersion)
+
+	batch = s.db.NewBatch()
+	require.NoError(batch.Set(collision, []byte("colliding receipt")))
+	require.NoError(batch.Commit(Sync))
+	require.NoError(batch.Close())
+	require.Nil(cache.Observe(key, value, snapshotRevision), "an ambiguous write slot falls back to the current value")
+	require.True(cache.WithCurrent(key, version, func() {}), "a collision does not invalidate a known current cache entry")
+
+	snapshotRevision = cache.Revision()
+	batch = s.db.NewBatch()
+	require.NoError(batch.Delete(key))
+	require.NoError(batch.Commit(Sync))
+	require.NoError(batch.Close())
+	require.Nil(cache.Observe(key, value, snapshotRevision), "a committed deletion fences observations even without a cache entry")
+	require.False(cache.WithCurrent(key, version, func() {}))
+}
+
+func (s *DBContractSuite) TestEventCacheFencesSnapshotRecovery() {
+	ConfigureEventCache(s.db, 4)
+	cache := EventCacheFor(s.db)
+	key := utils.EventKey(1, 2, 0)
+	oldRevision := cache.Revision()
+	cache.SetRestoring(true)
+	restoringRevision := cache.Revision()
+	s.Require().Nil(cache.Observe(key, []byte("old"), restoringRevision))
+	cache.SetRestoring(false)
+	s.Require().Nil(cache.Observe(key, []byte("old"), oldRevision))
+	s.Require().Nil(cache.Observe(key, []byte("old"), restoringRevision))
+	s.Require().NotNil(cache.Observe(key, []byte("new"), cache.Revision()))
 }
 
 func (s *DBContractSuite) TestEventCacheHitsAndUnrelatedWriteProceedDuringDelivery() {

@@ -53,6 +53,7 @@ type Dispatcher struct {
 	Limits                     ScanLimits
 	HeapType                   config.HeapType // installed before Run; changing the heap requires a restart
 	TimeBucket                 time.Duration
+	RepairScanInterval         time.Duration
 	cursors                    map[string]*scanCursor // owned by the scheduler
 	DiscoveryWorkers           int
 	ShardWorkers               int
@@ -84,6 +85,7 @@ func NewDispatcher(
 		HeapType:                   defaults.HeapType,
 		DiscoveryWorkers:           defaults.DiscoveryWorkers,
 		ShardWorkers:               defaults.ShardWorkers,
+		RepairScanInterval:         defaults.RepairScanInterval,
 		PreloadScanIdleMaxInterval: defaults.PreloadScanIdleMaxInterval,
 		db:                         db,
 		hub:                        hub,
@@ -237,6 +239,7 @@ func (d *Dispatcher) newDiscoveryScanner() discoveryScanner {
 		deleter:               d.deleter,
 		logger:                d.logger,
 		timeBucket:            d.TimeBucket,
+		repairScanInterval:    d.RepairScanInterval,
 		limits:                d.Limits,
 		lookahead:             d.PreloadLookahead,
 		maintenanceRecipients: d.MaintenanceRecipients,

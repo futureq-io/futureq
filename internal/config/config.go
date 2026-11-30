@@ -221,6 +221,7 @@ type Delivery struct {
 	ConsumerQueueSize          int           `mapstructure:"consumerQueueSize" yaml:"consumerQueueSize"`
 	TimeBucket                 time.Duration `mapstructure:"timeBucket" yaml:"timeBucket"`
 	DispatchPollInterval       time.Duration `mapstructure:"dispatchPollInterval" yaml:"dispatchPollInterval"`
+	RepairScanInterval         time.Duration `mapstructure:"repairScanInterval" yaml:"repairScanInterval"`
 	PreloadLookahead           time.Duration `mapstructure:"preloadLookahead" yaml:"preloadLookahead"`
 	PreloadMaxMessages         int           `mapstructure:"preloadMaxMessages" yaml:"preloadMaxMessages"`
 	InFlightTimeout            time.Duration `mapstructure:"inFlightTimeout" yaml:"inFlightTimeout"`
@@ -546,6 +547,9 @@ func (c *Config) validatePublishAndDelivery() error {
 	}
 	if d.DispatchPollInterval <= 0 || d.InFlightTimeout <= 0 || d.DeleteBatchInterval <= 0 || d.TTLSweepInterval <= 0 {
 		return fmt.Errorf("delivery intervals and timeout must be positive")
+	}
+	if d.RepairScanInterval <= 0 {
+		return fmt.Errorf("delivery.repairScanInterval must be positive")
 	}
 	if d.DeleteWorkers < 1 || d.DeleteWorkers > 256 {
 		return fmt.Errorf("delivery.deleteWorkers must be 1..256")

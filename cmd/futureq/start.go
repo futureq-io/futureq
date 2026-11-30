@@ -168,6 +168,7 @@ func startRun(cmd *cobra.Command, _ []string) {
 	disp.HeapType = cfg.Delivery.HeapType
 	logger.Info("delivery heap selected", zap.String("heapType", string(disp.HeapType)))
 	disp.TimeBucket = cfg.Delivery.TimeBucket
+	disp.RepairScanInterval = cfg.Delivery.RepairScanInterval
 	disp.DiscoveryWorkers = cfg.Delivery.DiscoveryWorkers
 	disp.ShardWorkers = cfg.Delivery.ShardWorkers
 	if cpus := runtime.GOMAXPROCS(0); disp.ShardWorkers > cpus/disp.DiscoveryWorkers {

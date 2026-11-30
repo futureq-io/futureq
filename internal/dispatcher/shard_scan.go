@@ -138,6 +138,7 @@ const noDueBucket = ^uint64(0)
 
 type shardDueState struct {
 	cursor    scanCursor
+	forward   scanCursor // standalone only, retains its position at the end of a scan
 	revision  uint64
 	notBefore uint64
 	peek      bool // the bounded due range was empty; check for live keys
@@ -146,21 +147,27 @@ type shardDueState struct {
 // A discovery lane owns this state until its result is returned to the
 // scheduler. Each shard has a frozen endpoint and its own cyclic cursor.
 type shardedDueScan struct {
-	shards    shardSlotRanges // zero denotes the unsharded time-ordered range
-	state     map[int]shardDueState
-	next      int
-	layouts   int
-	layoutRev uint64
-	idleUntil uint64
-	idleRev   uint64
-	watch     *storage.TopicRevision         // synchronous scan only
-	revisions *storage.TopicRevisionSnapshot // synchronous scan only
+	shards             shardSlotRanges // zero denotes the unsharded time-ordered range
+	state              map[int]shardDueState
+	next               int
+	layouts            int
+	layoutRev          uint64
+	idleUntil          uint64
+	idleRev            uint64
+	repairAt           time.Time // standalone only
+	repairNext         int
+	repairAfterForward bool
+	watch              *storage.TopicRevision         // synchronous scan only
+	revisions          *storage.TopicRevisionSnapshot // synchronous scan only
 }
 
 // A lane whose earliest hint is still in the future can stay idle even when
 // writes to other lanes have advanced the topic revision.
 func (scan *shardedDueScan) idle(last, revision uint64, shards *storage.TopicRevisionSnapshot) bool {
 	if scan == nil || scan.idleUntil <= last {
+		return false
+	}
+	if !scan.repairAt.IsZero() && !time.Now().Before(scan.repairAt) {
 		return false
 	}
 	if scan.idleRev == revision {

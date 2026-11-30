@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/futureq-io/futureq/pkg/utils"
 )
 
@@ -46,23 +47,31 @@ type eventMutation struct {
 // EventCache retains encoded event values across discovery and apply.
 // All bytes returned by it are immutable.
 type EventCache struct {
-	shards    []eventCacheShard
-	revision  atomic.Uint64
-	restoring atomic.Bool
+	shards          []eventCacheShard
+	revision        atomic.Uint64
+	restoreRevision atomic.Uint64
+	restoring       atomic.Bool
 }
 
 type eventCacheShard struct {
-	mu         sync.RWMutex
-	entries    map[[utils.EventKeySize]byte]*list.Element
-	pending    map[[utils.EventKeySize]byte]eventMutation
-	lru        list.List
-	maxEntries int
+	mu             sync.RWMutex
+	entries        map[[utils.EventKeySize]byte]*list.Element
+	pending        map[[utils.EventKeySize]byte]eventMutation
+	writeRevisions []uint64
+	lru            list.List
+	maxEntries     int
 }
 
 func (c *EventCache) shard(id [utils.EventKeySize]byte) *eventCacheShard {
 	// Sequential event IDs distribute adjacent publish and dispatch work.
 	eventID := binary.BigEndian.Uint64(id[utils.EventKeySize-8:])
 	return &c.shards[eventID%uint64(len(c.shards))]
+}
+
+// Every key has a stable slot independent of cache residency. Collisions
+// can reject an otherwise fresh observation, but never admit a stale one.
+func (s *eventCacheShard) writeSlot(id [utils.EventKeySize]byte) uint64 {
+	return xxhash.Sum64(id[:]) % uint64(len(s.writeRevisions))
 }
 
 // ConfigureEventCache uses the broker's preload message limit. Call it before
@@ -73,10 +82,12 @@ func ConfigureEventCache(db DB, preloadMaxMessages int) {
 		n := min(runtime.GOMAXPROCS(0), preloadMaxMessages)
 		cache = &EventCache{shards: make([]eventCacheShard, n)}
 		for i := range cache.shards {
-			cache.shards[i].maxEntries = preloadMaxMessages / n
+			shard := &cache.shards[i]
+			shard.maxEntries = preloadMaxMessages / n
 			if i < preloadMaxMessages%n {
-				cache.shards[i].maxEntries++
+				shard.maxEntries++
 			}
+			shard.writeRevisions = make([]uint64, 2*shard.maxEntries)
 		}
 	}
 	switch engine := db.(type) {
@@ -94,32 +105,35 @@ func EventCacheFor(db DB) *EventCache {
 	return nil
 }
 
-// Revision is captured before opening a scan snapshot. It is only used to
-// admit values from that snapshot. Admitted entries have per-key versions.
+// Revision is captured before opening a scan snapshot. Observe compares it
+// with writes to the observed key and with the snapshot recovery fence.
 func (c *EventCache) Revision() uint64 {
 	return c.revision.Load()
 }
 
 func (c *EventCache) Observe(key, value []byte, revision uint64) *EventVersion {
-	if len(key) != utils.EventKeySize || revision != c.Revision() {
+	if len(key) != utils.EventKeySize {
 		return nil
 	}
 	id := [utils.EventKeySize]byte(key)
 	shard := c.shard(id)
+	slot := shard.writeSlot(id)
 	shard.mu.RLock()
-	if !c.restoring.Load() && revision == c.Revision() {
-		if event := shard.cached(id); event != nil {
-			event.touch()
-			shard.mu.RUnlock()
-			return &event.version
-		}
+	if c.restoring.Load() || revision < c.restoreRevision.Load() || revision < shard.writeRevisions[slot] {
+		shard.mu.RUnlock()
+		return nil
+	}
+	if event := shard.cached(id); event != nil {
+		event.touch()
+		shard.mu.RUnlock()
+		return &event.version
 	}
 	shard.mu.RUnlock()
 
 	owned := bytes.Clone(value)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
-	if c.restoring.Load() || shard.pending[id].writers != 0 || revision != c.Revision() {
+	if c.restoring.Load() || revision < c.restoreRevision.Load() || revision < shard.writeRevisions[slot] || shard.pending[id].writers != 0 {
 		return nil
 	}
 	event := shard.entry(id).Value.(*cachedEvent)
@@ -229,7 +243,7 @@ func (c *EventCache) SetRestoring(restoring bool) {
 			shard.mu.Unlock()
 		}
 	}
-	c.revision.Add(1)
+	c.restoreRevision.Store(c.revision.Add(1))
 	if !restoring {
 		c.restoring.Store(false)
 	}
@@ -318,13 +332,15 @@ func (c *EventCache) begin(updates eventCacheUpdates) {
 }
 
 func (c *EventCache) finish(updates eventCacheUpdates, committed bool) {
-	// Reject snapshots opened before the storage commit before making any
-	// written key available for cache admission.
-	c.revision.Add(1)
+	// Record the write after the DB commit and before clearing pending.
+	revision := c.revision.Add(1)
 	for shard, keys := range updates {
 		shard.mu.Lock()
 		refresh := committed && !c.restoring.Load()
 		for id, value := range keys {
+			slot := shard.writeSlot(id)
+			// Commits can acquire shard locks out of revision order.
+			shard.writeRevisions[slot] = max(shard.writeRevisions[slot], revision)
 			shard.finish(id, value, refresh)
 		}
 		shard.mu.Unlock()

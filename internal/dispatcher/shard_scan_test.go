@@ -225,6 +225,130 @@ func (s *ShardScanSuite) TestStandaloneShardWorkersDeliverBothRangesFromOneSnaps
 	require.ElementsMatch([][]byte{first, second}, tags)
 }
 
+func (s *ShardScanSuite) TestStandaloneForwardScanRecoversLateInsertThroughRepair() {
+	d, _ := newPipelineTest(&s.Suite)
+	d.hub.EnableStandaloneShardScans()
+	d.hub.Register("local", "orders", "workers", make(chan *pb.QueueMessage, 4))
+	d.Limits.WorkTime = time.Second
+	scanner := d.newDiscoveryScanner()
+	now := time.Now()
+	first := putShardBudgetPayload(&s.Suite, d, "orders", 1, 1, 32, now.Add(-time.Second))
+	chunk, cursor := scanner.collectTopic("orders", now.UnixMilli(), nil)
+	s.Require().Len(chunk.items, 1)
+	s.Require().Equal(first, chunk.items[0].Key)
+
+	late := putShardBudgetPayload(&s.Suite, d, "orders", 1, 2, 32, now.Add(-2*time.Second))
+	next := putShardBudgetPayload(&s.Suite, d, "orders", 1, 3, 32, now.Add(-time.Millisecond))
+	cursor.shards.repairAt = now.Add(time.Hour)
+	chunk, cursor = scanner.collectTopic("orders", now.UnixMilli(), cursor)
+	s.Require().Len(chunk.items, 1)
+	s.Require().Equal(next, chunk.items[0].Key)
+
+	scanner.skipKeys = func(key [utils.EventKeySize]byte) bool {
+		return bytes.Equal(key[:], first) || bytes.Equal(key[:], next)
+	}
+	cursor.shards.repairAt = now.Add(-time.Second)
+	chunk, _ = scanner.collectTopic("orders", now.UnixMilli(), cursor)
+	s.Require().Len(chunk.items, 1)
+	s.Require().Equal(late, chunk.items[0].Key)
+}
+
+func (s *ShardScanSuite) TestStandaloneForwardAndRepairShareOneCandidateBudget() {
+	d, _ := newPipelineTest(&s.Suite)
+	d.hub.EnableStandaloneShardScans()
+	d.hub.Register("local", "orders", "workers", make(chan *pb.QueueMessage, 4))
+	d.Limits.Candidates, d.Limits.WorkTime = 1, time.Second
+	scanner := d.newDiscoveryScanner()
+	now := time.Now()
+	first := putShardBudgetPayload(&s.Suite, d, "orders", 1, 1, 32, now.Add(-3*time.Second))
+	chunk, cursor := scanner.collectTopic("orders", now.UnixMilli(), nil)
+	s.Require().Len(chunk.items, 1)
+	s.Require().Equal(first, chunk.items[0].Key)
+
+	late := putShardBudgetPayload(&s.Suite, d, "orders", 1, 2, 32, now.Add(-4*time.Second))
+	next := putShardBudgetPayload(&s.Suite, d, "orders", 1, 3, 32, now.Add(-2*time.Second))
+	last := putShardBudgetPayload(&s.Suite, d, "orders", 1, 4, 32, now.Add(-time.Second))
+	for _, want := range [][]byte{late, next, first, last} {
+		cursor.shards.repairAt = now.Add(-time.Second)
+		chunk, cursor = scanner.collectTopic("orders", now.UnixMilli(), cursor)
+		s.Require().Len(chunk.items, 1)
+		s.Require().Equal(want, chunk.items[0].Key)
+	}
+}
+
+func (s *ShardScanSuite) TestStandaloneForwardScanPassesFutureKeysInCurrentBucket() {
+	d, _ := newPipelineTest(&s.Suite)
+	d.hub.EnableStandaloneShardScans()
+	const topic = "orders"
+	d.hub.Register("local", topic, "workers", make(chan *pb.QueueMessage, 4))
+	d.TimeBucket = time.Hour
+	d.Limits.Examined, d.Limits.WorkTime = 2, time.Second
+	scanner := d.newDiscoveryScanner()
+	now := time.Now()
+	// Pin the keys to one bucket regardless of the wall-clock bucket boundary.
+	bucket := utils.ShardStorageBucket(1, utils.CalculateBucket(now.UnixMilli(), d.TimeBucket))
+	put := func(id uint64, at time.Time) []byte {
+		value, err := proto.Marshal(&storagepb.StoredMessage{Topic: topic, EnqueuedAtUnixMs: at.UnixMilli()})
+		s.Require().NoError(err)
+		key := bucket.EventKey(utils.TopicHash(topic), id)
+		s.Require().NoError(storeProbeEvent(d.db, key, value))
+		return key
+	}
+	future := put(1, now.Add(time.Hour))
+	put(2, now.Add(time.Hour))
+	due := put(3, now)
+	chunk, cursor := scanner.collectTopic(topic, now.UnixMilli(), nil)
+	s.Require().Empty(chunk.items)
+	cursor.shards.repairAt = now.Add(time.Hour)
+	chunk, cursor = scanner.collectTopic(topic, now.UnixMilli(), cursor)
+	s.Require().Len(chunk.items, 1)
+	s.Require().Equal(due, chunk.items[0].Key)
+
+	// Make the same key eligible for delivery without waiting for wall time.
+	put(1, now)
+	cursor.shards.repairAt = now.Add(-time.Second)
+	chunk, _ = scanner.collectTopic(topic, now.UnixMilli(), cursor)
+	s.Require().Len(chunk.items, 1)
+	s.Require().Equal(future, chunk.items[0].Key)
+}
+
+func (s *ShardScanSuite) TestStandaloneRepairWaitsForConfiguredInterval() {
+	d, _ := newPipelineTest(&s.Suite)
+	d.hub.EnableStandaloneShardScans()
+	const topic = "orders"
+	d.hub.Register("local", topic, "workers", make(chan *pb.QueueMessage, 4))
+	d.Limits.Candidates, d.Limits.WorkTime = 1, time.Second
+	d.RepairScanInterval = time.Hour
+	scanner := d.newDiscoveryScanner()
+	now := time.Now()
+	putShardBudgetPayload(&s.Suite, d, topic, 1, 1, 32, now.Add(-3*time.Second))
+	chunk, cursor := scanner.collectTopic(topic, now.UnixMilli(), nil)
+	s.Require().Equal(chunk.started.Add(d.RepairScanInterval), cursor.shards.repairAt)
+
+	late := putShardBudgetPayload(&s.Suite, d, topic, 1, 2, 32, now.Add(-4*time.Second))
+	next := putShardBudgetPayload(&s.Suite, d, topic, 1, 3, 32, now.Add(-2*time.Second))
+	chunk, cursor = scanner.collectTopic(topic, now.UnixMilli(), cursor)
+	s.Require().Len(chunk.items, 1)
+	s.Require().Equal(next, chunk.items[0].Key)
+
+	cursor.shards.repairAt = now
+	chunk, cursor = scanner.collectTopic(topic, now.UnixMilli(), cursor)
+	s.Require().Len(chunk.items, 1)
+	s.Require().Equal(late, chunk.items[0].Key)
+	s.Require().Equal(chunk.started.Add(d.RepairScanInterval), cursor.shards.repairAt)
+
+	// Forward discovery uses the next turn's full budget. Repair still waits
+	// for the next interval, even though an older candidate is available.
+	last := putShardBudgetPayload(&s.Suite, d, topic, 1, 4, 32, now.Add(-time.Second))
+	cursor.shards.repairAt = now
+	chunk, cursor = scanner.collectTopic(topic, now.UnixMilli(), cursor)
+	s.Require().Len(chunk.items, 1)
+	s.Require().Equal(last, chunk.items[0].Key)
+	s.Require().Equal(chunk.started.Add(d.RepairScanInterval), cursor.shards.repairAt)
+	chunk, _ = scanner.collectTopic(topic, now.UnixMilli(), cursor)
+	s.Require().Empty(chunk.items)
+}
+
 func (s *ShardScanSuite) TestShardScansFindDueAndFutureKeysInBothRanges() {
 	d, _ := newPipelineTest(&s.Suite)
 	d.Limits.WorkTime, d.PreloadLookahead = time.Second, time.Minute
