@@ -40,9 +40,9 @@ func (s *RetryExpirySuite) storeRetryFixture(db storage.DB, eventID uint64, dead
 	s.Require().NoError(err)
 	batch := db.NewBatch()
 	defer batch.Close() //nolint:errcheck
-	value, err := repository.EncodeStoredEvent(body, receipt)
+	storedEvent, err := repository.EncodeStoredEvent(body, receipt)
 	s.Require().NoError(err)
-	s.Require().NoError(batch.Set(key, value))
+	s.Require().NoError(batch.Set(key, storedEvent))
 	s.Require().NoError(batch.Commit(storage.Sync))
 	return &deliverypb.RetryCommand{
 		Operation: deliverypb.RetryCommand_START, NowMs: time.Now().UnixMilli(),
@@ -179,9 +179,9 @@ func (s *RetryExpirySuite) TestRetrySendActiveStopsAtMessageTTL() {
 	defer batch.Close() //nolint:errcheck
 	receipt, err := raft.MarshalPublishReceipt(0, []string{target.Recipient})
 	s.Require().NoError(err)
-	value, err := repository.EncodeStoredEvent(payload, receipt)
+	storedEvent, err := repository.EncodeStoredEvent(payload, receipt)
 	s.Require().NoError(err)
-	s.Require().NoError(batch.Set(target.Key, value))
+	s.Require().NoError(batch.Set(target.Key, storedEvent))
 	s.Require().NoError(batch.Commit(storage.Sync))
 
 	allowed, err := ledger.AuthorizeRetrySend(context.Background(), start, time.Minute,
@@ -284,9 +284,9 @@ func (s *RetryExpirySuite) TestExpiredFirstFrameStaysProtectedUntilRefundCommits
 	defer batch.Close() //nolint:errcheck
 	receipt, err := raft.MarshalPublishReceipt(0, []string{target.Recipient})
 	s.Require().NoError(err)
-	value, err := repository.EncodeStoredEvent(payload, receipt)
+	storedEvent, err := repository.EncodeStoredEvent(payload, receipt)
 	s.Require().NoError(err)
-	s.Require().NoError(batch.Set(target.Key, value))
+	s.Require().NoError(batch.Set(target.Key, storedEvent))
 	s.Require().NoError(batch.Commit(storage.Sync))
 
 	const ackWindow = 250 * time.Millisecond
@@ -983,9 +983,9 @@ func (s *RetryExpirySuite) TestFullOutcomeQueueDoesNotDropAnUnsentRefund() {
 	body, err := proto.Marshal(&storagepb.StoredMessage{Topic: topic, EnqueuedAtUnixMs: 100, MaxRetries: new(uint32(0))})
 	s.Require().NoError(err)
 	batch := db.NewBatch()
-	value, err := repository.EncodeStoredEvent(body, receipt)
+	storedEvent, err := repository.EncodeStoredEvent(body, receipt)
 	s.Require().NoError(err)
-	s.Require().NoError(batch.Set(key, value))
+	s.Require().NoError(batch.Set(key, storedEvent))
 	s.Require().NoError(batch.Commit(storage.Sync))
 	s.Require().NoError(batch.Close())
 	deadline := now.Add(time.Second).UnixMilli()
@@ -1259,9 +1259,9 @@ func (s *RetryExpirySuite) TestSweepDrainsMultipleBatchesAcrossTopics() {
 		})
 		s.Require().NoError(err)
 		batch := db.NewBatch()
-		value, err := repository.EncodeStoredEvent(message, receipt)
+		storedEvent, err := repository.EncodeStoredEvent(message, receipt)
 		s.Require().NoError(err)
-		s.Require().NoError(batch.Set(key, value))
+		s.Require().NoError(batch.Set(key, storedEvent))
 		s.Require().NoError(batch.Commit(storage.Sync))
 		s.Require().NoError(batch.Close())
 		target := &deliverypb.DeliveryAttemptTarget{Key: key, Recipient: "g:workers", Token: token, DeadlineMs: 110}
@@ -1421,9 +1421,9 @@ func (s *RetryExpirySuite) TestReceivedACKSurvivesExpiryWhileOutcomeWorkersAreBl
 	for i := range 3 {
 		key := utils.EventKey(1, utils.TopicHash(topic), uint64(i+1))
 		batch := db.NewBatch()
-		value, err := repository.EncodeStoredEvent(body, receipt)
+		storedEvent, err := repository.EncodeStoredEvent(body, receipt)
 		s.Require().NoError(err)
-		s.Require().NoError(batch.Set(key, value))
+		s.Require().NoError(batch.Set(key, storedEvent))
 		s.Require().NoError(batch.Commit(storage.Sync))
 		s.Require().NoError(batch.Close())
 		target := &deliverypb.DeliveryAttemptTarget{
