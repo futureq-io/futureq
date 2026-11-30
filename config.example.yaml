@@ -107,7 +107,7 @@ delivery:
   timeBucket: 1ms
   dispatchPollInterval: 5ms
   preloadLookahead: 0s # future caching is opt-in; try 100ms after workload evaluation
-  preloadMaxMessages: 512 # global full-message future-cache cap; 0 disables future caching
+  preloadMaxMessages: 512 # message limit for future preload and the event cache; 0 disables both
   inFlightTimeout: 5s
   retryOwnerLease: 15s # Raft retry ownership, at least 3x publish.proposalTimeout
   retryOwnerMaxClockSkew: 2s # Maximum clock difference between brokers, added to the recovery grace period

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/futureq-io/futureq/pkg/utils"
 	"github.com/stretchr/testify/suite"
@@ -94,6 +95,39 @@ func (s *DBContractSuite) TestEventCacheFencesCommitAndKeepsOtherKeysCurrent() {
 	require.NoError(batch.Commit(Sync))
 	require.Equal([]byte("new"), cache.Lookup(key))
 	cache.WithCurrent(key, retryVersion, func() { s.Fail("used a receipt replaced by commit") })
+}
+
+func (s *DBContractSuite) TestEventCacheHitsAndUnrelatedWriteProceedDuringDelivery() {
+	ConfigureEventCache(s.db, 4)
+	cache := EventCacheFor(s.db)
+	if len(cache.shards) < 2 {
+		s.T().Skip("requires more than one cache partition")
+	}
+	require := s.Require()
+	key, other := utils.EventKey(1, 2, 0), utils.EventKey(1, 2, 1)
+	version := cache.Observe(key, []byte("event"), cache.Revision())
+	require.NotNil(version)
+	result := make(chan bool, 1)
+	var proceeded bool
+	current := cache.WithCurrent(key, version, func() {
+		go func() {
+			// A hit on this key must share the read lock. A write to
+			// another partition must be able to acquire its own lock.
+			value := cache.Lookup(key)
+			_, _, hit, err := cache.Load(s.db, key)
+			updates := map[[utils.EventKeySize]byte][]byte{[utils.EventKeySize]byte(other): nil}
+			cache.begin(updates)
+			cache.finish(updates, true)
+			result <- string(value) == "event" && hit && err == nil
+		}()
+		select {
+		case proceeded = <-result:
+		case <-time.After(time.Second):
+		}
+	})
+	require.True(current)
+	require.True(proceeded, "read hits and unrelated commits should proceed while delivery holds its fence")
+	require.True(cache.WithCurrent(key, version, func() {}), "an unrelated commit must keep the cached version current")
 }
 
 func (s *DBContractSuite) TestEventCacheUsesConfiguredPreloadCount() {

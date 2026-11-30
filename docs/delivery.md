@@ -32,16 +32,20 @@ queues, NACKs, and timeout retries. Iterators close before preparation begins.
 Two bounded discovery workers load owned full-message data into per-topic heaps.
 The scheduler selects exact due times independently of scans and quorum work.
 `delivery.preloadLookahead` controls future discovery (default disabled; opt-in trial: 100 ms), and
-`delivery.preloadMaxMessages` bounds future messages across topics (default 512).
+`delivery.preloadMaxMessages` sets the message limit for future preload across topics and for the encoded event cache (default 512).
 A separate bounded due allowance keeps ordinary delivery working when either
 future setting is zero and when the future cache is full.
 
 A timer wakes at eligible cached deadlines. Destinations were already frozen at
 publication and stored in the same event value as the payload. Discovery reads
-them together. Delivery reuses the scanned receipt while the storage revision
-matches, otherwise it reads the current receipt from the event key. Workers
-recheck the exact due time and TTL before enqueueing through the Hub. Clustered workers still need a valid
-ownership permit, renewed by periodic quorum reads. Lagging replicas can produce
+them together. The broker keeps a bounded cache of encoded events. Writes fence
+the affected key before committing, then update or evict that key. Dispatch and
+the sender check the event's current version, and an in-flight delivery gives
+its event priority in the cache until its tracking is released. ACK apply can
+reuse the encoded event from the local replica's cache. Misses read storage,
+and snapshot recovery invalidates the cache. Workers recheck the exact due time
+and TTL before enqueueing. Clustered workers still need a valid ownership permit,
+renewed by periodic quorum reads. Lagging replicas can produce
 duplicates before observing another replica's ACK, as allowed by at-least-once.
 Valid cached data avoids a second full-payload Get/decode in final delivery;
 uncertain/invalidated data uses a counted fresh-read fallback. The original

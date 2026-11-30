@@ -3,7 +3,9 @@ package storage
 import (
 	"bytes"
 	"container/list"
+	"encoding/binary"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -26,6 +28,13 @@ type cachedEvent struct {
 	key     [utils.EventKeySize]byte
 	version EventVersion
 	value   []byte
+	recent  atomic.Bool
+}
+
+func (e *cachedEvent) touch() {
+	if !e.recent.Load() {
+		e.recent.Store(true)
+	}
 }
 
 type eventMutation struct {
@@ -37,13 +46,23 @@ type eventMutation struct {
 // EventCache retains encoded event values across discovery and apply.
 // All bytes returned by it are immutable.
 type EventCache struct {
+	shards    []eventCacheShard
+	revision  atomic.Uint64
+	restoring atomic.Bool
+}
+
+type eventCacheShard struct {
 	mu         sync.RWMutex
 	entries    map[[utils.EventKeySize]byte]*list.Element
 	pending    map[[utils.EventKeySize]byte]eventMutation
 	lru        list.List
 	maxEntries int
-	revision   uint64
-	restoring  bool
+}
+
+func (c *EventCache) shard(id [utils.EventKeySize]byte) *eventCacheShard {
+	// Sequential event IDs distribute adjacent publish and dispatch work.
+	eventID := binary.BigEndian.Uint64(id[utils.EventKeySize-8:])
+	return &c.shards[eventID%uint64(len(c.shards))]
 }
 
 // ConfigureEventCache uses the broker's preload message limit. Call it before
@@ -51,7 +70,14 @@ type EventCache struct {
 func ConfigureEventCache(db DB, preloadMaxMessages int) {
 	var cache *EventCache
 	if preloadMaxMessages > 0 {
-		cache = &EventCache{maxEntries: preloadMaxMessages}
+		n := min(runtime.GOMAXPROCS(0), preloadMaxMessages)
+		cache = &EventCache{shards: make([]eventCacheShard, n)}
+		for i := range cache.shards {
+			cache.shards[i].maxEntries = preloadMaxMessages / n
+			if i < preloadMaxMessages%n {
+				cache.shards[i].maxEntries++
+			}
+		}
 	}
 	switch engine := db.(type) {
 	case *Pebble:
@@ -71,25 +97,34 @@ func EventCacheFor(db DB) *EventCache {
 // Revision is captured before opening a scan snapshot. It is only used to
 // admit values from that snapshot. Admitted entries have per-key versions.
 func (c *EventCache) Revision() uint64 {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.revision
+	return c.revision.Load()
 }
 
 func (c *EventCache) Observe(key, value []byte, revision uint64) *EventVersion {
-	if len(key) != utils.EventKeySize {
+	if len(key) != utils.EventKeySize || revision != c.Revision() {
 		return nil
 	}
 	id := [utils.EventKeySize]byte(key)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.restoring || c.pending[id].writers != 0 || revision != c.revision {
+	shard := c.shard(id)
+	shard.mu.RLock()
+	if !c.restoring.Load() && revision == c.Revision() {
+		if event := shard.cached(id); event != nil {
+			event.touch()
+			shard.mu.RUnlock()
+			return &event.version
+		}
+	}
+	shard.mu.RUnlock()
+
+	owned := bytes.Clone(value)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if c.restoring.Load() || shard.pending[id].writers != 0 || revision != c.Revision() {
 		return nil
 	}
-	elem := c.entry(id)
-	event := elem.Value.(*cachedEvent)
+	event := shard.entry(id).Value.(*cachedEvent)
 	if event.value == nil {
-		event.value = bytes.Clone(value)
+		event.value = owned
 	}
 	return &event.version
 }
@@ -101,14 +136,14 @@ func (c *EventCache) Lookup(key []byte) []byte {
 		return nil
 	}
 	id := [utils.EventKeySize]byte(key)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.restoring || c.pending[id].writers != 0 {
-		return nil
-	}
-	if elem := c.entries[id]; elem != nil {
-		c.lru.MoveToFront(elem)
-		return elem.Value.(*cachedEvent).value
+	shard := c.shard(id)
+	shard.mu.RLock()
+	defer shard.mu.RUnlock()
+	if !c.restoring.Load() {
+		if event := shard.cached(id); event != nil {
+			event.touch()
+			return event.value
+		}
 	}
 	return nil
 }
@@ -120,138 +155,193 @@ func (c *EventCache) Load(db DB, key []byte) ([]byte, *EventVersion, bool, error
 		return nil, nil, false, ErrNotFound
 	}
 	id := [utils.EventKeySize]byte(key)
-	c.mu.Lock()
-	if c.restoring || c.pending[id].writers != 0 {
-		c.mu.Unlock()
+	shard := c.shard(id)
+	shard.mu.RLock()
+	if !c.restoring.Load() {
+		if event := shard.cached(id); event != nil {
+			event.touch()
+			value := event.value
+			shard.mu.RUnlock()
+			return value, &event.version, true, nil
+		}
+	}
+	shard.mu.RUnlock()
+
+	shard.mu.Lock()
+	if c.restoring.Load() || shard.pending[id].writers != 0 {
+		shard.mu.Unlock()
 		return nil, nil, false, ErrEventUpdating
 	}
-	elem := c.entry(id)
+	elem := shard.entry(id)
 	event := elem.Value.(*cachedEvent)
 	if value := event.value; value != nil {
-		c.mu.Unlock()
+		event.touch()
+		shard.mu.Unlock()
 		return value, &event.version, true, nil
 	}
-	c.mu.Unlock()
+	shard.mu.Unlock()
 
 	data, closer, err := db.Get(key)
 	if err != nil {
 		return nil, nil, false, err
 	}
 	defer closer.Close() //nolint:errcheck
+	owned := bytes.Clone(data)
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.restoring || c.pending[id].writers != 0 || c.entries[id] != elem {
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if c.restoring.Load() || shard.entries[id] != elem {
 		return nil, nil, false, ErrEventUpdating
 	}
 	if event.value == nil {
-		event.value = bytes.Clone(data)
-		return event.value, &event.version, false, nil
+		event.value = owned
 	}
 	return event.value, &event.version, false, nil
 }
 
 // WithCurrent keeps the version current through enqueue. Commit marks the key
-// pending under the same lock before calling the storage engine.
+// pending under the same shard lock before calling the storage engine.
 func (c *EventCache) WithCurrent(key []byte, version *EventVersion, use func()) bool {
 	id := [utils.EventKeySize]byte(key)
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	elem := c.entries[id]
-	if !c.restoring && c.pending[id].writers == 0 && elem != nil && &elem.Value.(*cachedEvent).version == version {
-		use()
-		return true
+	shard := c.shard(id)
+	shard.mu.RLock()
+	defer shard.mu.RUnlock()
+	if c.restoring.Load() {
+		return false
 	}
-	return false
+	event := shard.cached(id)
+	if event == nil || &event.version != version {
+		return false
+	}
+	use()
+	return true
 }
 
 // SetRestoring drops cached events and prevents fills during snapshot recovery.
 func (c *EventCache) SetRestoring(restoring bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.restoring = restoring
-	c.revision++
-	clear(c.entries)
-	c.lru.Init()
+	if restoring {
+		c.restoring.Store(true)
+		for i := range c.shards {
+			shard := &c.shards[i]
+			shard.mu.Lock()
+			clear(shard.entries)
+			shard.lru.Init()
+			shard.mu.Unlock()
+		}
+	}
+	c.revision.Add(1)
+	if !restoring {
+		c.restoring.Store(false)
+	}
 }
 
-func (c *EventCache) entry(id [utils.EventKeySize]byte) *list.Element {
-	if elem := c.entries[id]; elem != nil {
-		c.lru.MoveToFront(elem)
+// The shard lock must be held. Pending writes remove their entries before
+// releasing the lock, so a value in the map is always committed.
+func (s *eventCacheShard) cached(id [utils.EventKeySize]byte) *cachedEvent {
+	if elem := s.entries[id]; elem != nil {
+		event := elem.Value.(*cachedEvent)
+		if event.value != nil {
+			return event
+		}
+	}
+	return nil
+}
+
+func (s *eventCacheShard) entry(id [utils.EventKeySize]byte) *list.Element {
+	if elem := s.entries[id]; elem != nil {
 		return elem
 	}
-	if c.entries == nil {
-		c.entries = make(map[[utils.EventKeySize]byte]*list.Element)
+	if s.entries == nil {
+		s.entries = make(map[[utils.EventKeySize]byte]*list.Element)
 	}
-	if len(c.entries) == c.maxEntries {
-		c.remove(c.victim())
+	if len(s.entries) == s.maxEntries {
+		s.remove(s.victim())
 	}
-	elem := c.lru.PushFront(&cachedEvent{key: id, version: EventVersion{references: new(atomic.Int32)}})
-	c.entries[id] = elem
+	elem := s.lru.PushFront(&cachedEvent{key: id, version: EventVersion{references: new(atomic.Int32)}})
+	s.entries[id] = elem
 	return elem
 }
 
-// Prefer evicting unpinned entries. The configured limit still applies
-// when every cached event is in flight.
-func (c *EventCache) victim() *list.Element {
-	oldest := c.lru.Back()
+// Give recently used entries a second chance and prefer evicting entries
+// without in-flight references. Read hits only set a bit.
+func (s *eventCacheShard) victim() *list.Element {
+	oldest := s.lru.Back()
+	var unpinned *list.Element
 	for elem := oldest; elem != nil; elem = elem.Prev() {
-		if elem.Value.(*cachedEvent).version.references.Load() == 0 {
+		event := elem.Value.(*cachedEvent)
+		if event.version.references.Load() != 0 {
+			continue
+		}
+		if !event.recent.Swap(false) {
 			return elem
 		}
+		if unpinned == nil {
+			unpinned = elem
+		}
+	}
+	if unpinned != nil {
+		return unpinned
 	}
 	return oldest
 }
 
-func (c *EventCache) remove(elem *list.Element) {
+func (s *eventCacheShard) remove(elem *list.Element) {
 	if elem == nil {
 		return
 	}
 	event := elem.Value.(*cachedEvent)
-	delete(c.entries, event.key)
-	c.lru.Remove(elem)
+	delete(s.entries, event.key)
+	s.lru.Remove(elem)
 }
 
 func (c *EventCache) begin(updates map[[utils.EventKeySize]byte][]byte) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.revision++
-	if c.pending == nil {
-		c.pending = make(map[[utils.EventKeySize]byte]eventMutation)
-	}
+	c.revision.Add(1)
 	for id := range updates {
-		mutation := c.pending[id]
-		if elem := c.entries[id]; elem != nil {
+		shard := c.shard(id)
+		shard.mu.Lock()
+		if shard.pending == nil {
+			shard.pending = make(map[[utils.EventKeySize]byte]eventMutation)
+		}
+		mutation := shard.pending[id]
+		if elem := shard.entries[id]; elem != nil {
 			mutation.references = elem.Value.(*cachedEvent).version.references
 		}
 		mutation.overlap = mutation.writers != 0 || mutation.overlap
 		mutation.writers++
-		c.pending[id] = mutation
-		c.remove(c.entries[id])
+		shard.pending[id] = mutation
+		shard.remove(shard.entries[id])
+		shard.mu.Unlock()
 	}
 }
 
 func (c *EventCache) finish(updates map[[utils.EventKeySize]byte][]byte, committed bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.revision++
+	// Reject snapshots opened before the storage commit before making any
+	// written key available for cache admission.
+	c.revision.Add(1)
 	for id, value := range updates {
-		mutation := c.pending[id]
-		mutation.writers--
-		if mutation.writers != 0 {
-			c.pending[id] = mutation
-			continue
+		shard := c.shard(id)
+		shard.mu.Lock()
+		shard.finish(id, value, committed && !c.restoring.Load())
+		shard.mu.Unlock()
+	}
+}
+
+func (s *eventCacheShard) finish(id [utils.EventKeySize]byte, value []byte, committed bool) {
+	mutation := s.pending[id]
+	mutation.writers--
+	if mutation.writers != 0 {
+		s.pending[id] = mutation
+		return
+	}
+	delete(s.pending, id)
+	// Concurrent same-key commits can finish in a different order from
+	// storage. The next reader safely reloads these keys.
+	if committed && !mutation.overlap && value != nil {
+		event := s.entry(id).Value.(*cachedEvent)
+		if mutation.references != nil {
+			event.version.references = mutation.references
 		}
-		delete(c.pending, id)
-		// Concurrent same-key commits can finish in a different order from
-		// storage. The next reader safely reloads these keys.
-		if committed && !c.restoring && !mutation.overlap && value != nil {
-			event := c.entry(id).Value.(*cachedEvent)
-			if mutation.references != nil {
-				event.version.references = mutation.references
-			}
-			event.value = value
-		}
+		event.value = value
 	}
 }
 
