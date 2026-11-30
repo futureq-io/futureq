@@ -294,34 +294,39 @@ func (s *eventCacheShard) remove(elem *list.Element) {
 	s.lru.Remove(elem)
 }
 
-func (c *EventCache) begin(updates map[[utils.EventKeySize]byte][]byte) {
+type eventCacheUpdates map[*eventCacheShard]map[[utils.EventKeySize]byte][]byte
+
+func (c *EventCache) begin(updates eventCacheUpdates) {
 	c.revision.Add(1)
-	for id := range updates {
-		shard := c.shard(id)
+	for shard, keys := range updates {
 		shard.mu.Lock()
 		if shard.pending == nil {
 			shard.pending = make(map[[utils.EventKeySize]byte]eventMutation)
 		}
-		mutation := shard.pending[id]
-		if elem := shard.entries[id]; elem != nil {
-			mutation.references = elem.Value.(*cachedEvent).version.references
+		for id := range keys {
+			mutation := shard.pending[id]
+			if elem := shard.entries[id]; elem != nil {
+				mutation.references = elem.Value.(*cachedEvent).version.references
+			}
+			mutation.overlap = mutation.writers != 0 || mutation.overlap
+			mutation.writers++
+			shard.pending[id] = mutation
+			shard.remove(shard.entries[id])
 		}
-		mutation.overlap = mutation.writers != 0 || mutation.overlap
-		mutation.writers++
-		shard.pending[id] = mutation
-		shard.remove(shard.entries[id])
 		shard.mu.Unlock()
 	}
 }
 
-func (c *EventCache) finish(updates map[[utils.EventKeySize]byte][]byte, committed bool) {
+func (c *EventCache) finish(updates eventCacheUpdates, committed bool) {
 	// Reject snapshots opened before the storage commit before making any
 	// written key available for cache admission.
 	c.revision.Add(1)
-	for id, value := range updates {
-		shard := c.shard(id)
+	for shard, keys := range updates {
 		shard.mu.Lock()
-		shard.finish(id, value, committed && !c.restoring.Load())
+		refresh := committed && !c.restoring.Load()
+		for id, value := range keys {
+			shard.finish(id, value, refresh)
+		}
 		shard.mu.Unlock()
 	}
 }
@@ -348,7 +353,7 @@ func (s *eventCacheShard) finish(id [utils.EventKeySize]byte, value []byte, comm
 type eventBatch struct {
 	Batch
 	cache   *EventCache
-	updates map[[utils.EventKeySize]byte][]byte
+	updates eventCacheUpdates
 }
 
 func (b *eventBatch) Set(key, value []byte) error {
@@ -372,14 +377,21 @@ func (b *eventBatch) track(key, value []byte) {
 		return
 	}
 	if b.updates == nil {
-		b.updates = make(map[[utils.EventKeySize]byte][]byte)
+		b.updates = make(eventCacheUpdates)
 	}
 	id := [utils.EventKeySize]byte(key)
-	b.updates[id] = nil
+	shard := b.cache.shard(id)
+	keys := b.updates[shard]
+	if keys == nil {
+		keys = make(map[[utils.EventKeySize]byte][]byte)
+		b.updates[shard] = keys
+	}
 	// Only refresh entries previously read into the cache. Bulk publishes
 	// and snapshot writes avoid a second copy of their event values.
-	if value != nil && b.cache.Lookup(key) != nil {
-		b.updates[id] = bytes.Clone(value)
+	if value == nil || b.cache.Lookup(key) == nil {
+		keys[id] = nil
+	} else {
+		keys[id] = bytes.Clone(value)
 	}
 }
 

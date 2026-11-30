@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"testing"
 	"time"
 
@@ -107,27 +108,79 @@ func (s *DBContractSuite) TestEventCacheHitsAndUnrelatedWriteProceedDuringDelive
 	key, other := utils.EventKey(1, 2, 0), utils.EventKey(1, 2, 1)
 	version := cache.Observe(key, []byte("event"), cache.Revision())
 	require.NotNil(version)
+	batch := s.db.NewBatch()
+	defer batch.Close()
+	require.NoError(batch.Delete(other))
 	result := make(chan bool, 1)
-	var proceeded bool
+	var proceeded, received bool
 	current := cache.WithCurrent(key, version, func() {
 		go func() {
 			// A hit on this key must share the read lock. A write to
 			// another partition must be able to acquire its own lock.
 			value := cache.Lookup(key)
 			_, _, hit, err := cache.Load(s.db, key)
-			updates := map[[utils.EventKeySize]byte][]byte{[utils.EventKeySize]byte(other): nil}
-			cache.begin(updates)
-			cache.finish(updates, true)
-			result <- string(value) == "event" && hit && err == nil
+			commitErr := batch.Commit(NoSync)
+			result <- string(value) == "event" && hit && err == nil && commitErr == nil
 		}()
 		select {
 		case proceeded = <-result:
+			received = true
 		case <-time.After(time.Second):
 		}
 	})
+	if current && !received {
+		// Let the worker finish after releasing the delivery fence.
+		<-result
+	}
 	require.True(current)
 	require.True(proceeded, "read hits and unrelated commits should proceed while delivery holds its fence")
 	require.True(cache.WithCurrent(key, version, func() {}), "an unrelated commit must keep the cached version current")
+}
+
+func (s *DBContractSuite) TestEventCacheBatchesMutationsByShard() {
+	ConfigureEventCache(s.db, 4*runtime.GOMAXPROCS(0))
+	cache := EventCacheFor(s.db)
+	require := s.Require()
+	stride := uint64(len(cache.shards))
+	rewrite := utils.EventKey(1, 2, 0)
+	remove := utils.EventKey(1, 2, stride)
+	unchanged := utils.EventKey(1, 2, 2*stride)
+	other := utils.EventKey(1, 2, 2*stride+1)
+	keys := [][]byte{rewrite, remove, unchanged, other}
+	versions := make([]*EventVersion, len(keys))
+	for i, key := range keys {
+		versions[i] = cache.Observe(key, []byte("old"), cache.Revision())
+		require.NotNil(versions[i])
+	}
+
+	batch := s.db.NewBatch().(*eventBatch)
+	defer batch.Close()
+	require.NoError(batch.Set(rewrite, []byte("first")))
+	require.NoError(batch.Set(rewrite, []byte("last")))
+	require.NoError(batch.Set(remove, []byte("discard")))
+	require.NoError(batch.Delete(remove))
+	require.NoError(batch.Set(other, []byte("updated")))
+	require.Len(batch.updates, min(2, len(cache.shards)))
+	trackedKeys := 0
+	for _, updates := range batch.updates {
+		trackedKeys += len(updates)
+	}
+	require.Equal(3, trackedKeys, "repeated writes are grouped once per key")
+
+	batch.Batch = &eventCommitHook{Batch: batch.Batch, beforeCommit: func() error {
+		for _, i := range []int{0, 1, 3} {
+			_, _, _, err := cache.Load(s.db, keys[i])
+			require.ErrorIs(err, ErrEventUpdating)
+			require.False(cache.WithCurrent(keys[i], versions[i], func() {}))
+		}
+		require.True(cache.WithCurrent(unchanged, versions[2], func() {}))
+		return nil
+	}}
+	require.NoError(batch.Commit(Sync))
+	require.Equal([]byte("last"), cache.Lookup(rewrite))
+	require.Nil(cache.Lookup(remove))
+	require.Equal([]byte("updated"), cache.Lookup(other))
+	require.True(cache.WithCurrent(unchanged, versions[2], func() {}))
 }
 
 func (s *DBContractSuite) TestEventCacheUsesConfiguredPreloadCount() {
