@@ -194,7 +194,7 @@ type ledgerWriteFailureBatch struct {
 }
 
 func (b *ledgerWriteFailureBatch) Set(k, v []byte) error {
-	if strings.HasPrefix(string(k), "metadata/delivery/") && b.db.fail != nil {
+	if len(k) == utils.EventKeySize && b.db.fail != nil {
 		return b.db.fail
 	}
 	return b.Batch.Set(k, v)
@@ -415,14 +415,12 @@ func (s *DeliveryLedgerSuite) TestStandaloneFinalAckCommitsBeforeDeletingTrackin
 
 	assertStored := func(present bool) {
 		s.T().Helper()
-		for _, storedKey := range [][]byte{key, raft.DeliveryStateKey(key)} {
-			_, closer, err := d.db.Get(storedKey)
-			if present {
-				s.Require().NoError(err)
-				s.Require().NoError(closer.Close())
-			} else {
-				s.Require().ErrorIs(err, storage.ErrNotFound)
-			}
+		_, closer, err := d.db.Get(key)
+		if present {
+			s.Require().NoError(err)
+			s.Require().NoError(closer.Close())
+		} else {
+			s.Require().ErrorIs(err, storage.ErrNotFound)
 		}
 	}
 	assertTracked := func() {
@@ -441,7 +439,7 @@ func (s *DeliveryLedgerSuite) TestStandaloneFinalAckCommitsBeforeDeletingTrackin
 	ledger.OnDelete = func(keys [][]byte) {
 		s.Require().Equal([]string{"commit"}, callbacks)
 		s.Require().Equal([][]byte{key}, keys)
-		assertStored(false) // Both deletes must be visible before this callback.
+		assertStored(false) // The event deletion must be visible before this callback.
 		assertTracked()
 		d.RemoveInFlightBatch(keys)
 		h.RemoveDeletedBatch(keys)

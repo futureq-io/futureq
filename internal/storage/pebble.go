@@ -194,7 +194,11 @@ func (pb *pebbleBatch) Set(key, value []byte) error {
 	return err
 }
 func (pb *pebbleBatch) Delete(key []byte) error {
-	return pb.b.Delete(key, nil)
+	err := pb.b.Delete(key, nil)
+	if err == nil {
+		pb.writes.add(key)
+	}
+	return err
 }
 func (pb *pebbleBatch) Close() error { return pb.b.Close() }
 

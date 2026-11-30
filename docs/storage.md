@@ -28,7 +28,9 @@ largest layout uses 65,536 shards. Time buckets above the 55-bit maximum use
 the final unsharded bucket, and delivery still checks the exact scheduled time
 stored in the message.
 
-The stored value is the protobuf `StoredMessage` (topic, payload, enqueue time, delay, TTL, indexes). The 25-byte key doubles as the opaque `delivery_tag` consumers receive and echo back on ACK.
+The event value stores the protobuf message and its delivery receipt under one key. A broker-private length-delimited protobuf field at the start of the value contains the receipt, so delivery-state readers can skip decoding the payload. Partial ACKs and durable retry updates rewrite the event value. The 25-byte key doubles as the opaque `delivery_tag` consumers echo back on ACK.
+
+Development databases and snapshots with separate receipt keys require a reset.
 
 Reset development databases, Raft logs, and snapshots created with the previous
 24-byte key format before starting this version.

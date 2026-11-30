@@ -7,6 +7,7 @@ import (
 
 	"github.com/futureq-io/futureq/internal/metrics"
 	raft "github.com/futureq-io/futureq/internal/raft/event"
+	"github.com/futureq-io/futureq/internal/repository"
 	"github.com/futureq-io/futureq/internal/storage"
 	"github.com/futureq-io/futureq/pkg/utils"
 	deliverypb "github.com/futureq-io/protocol/proto/go/delivery"
@@ -27,13 +28,16 @@ type discoveryScanner struct {
 	maintenanceRecipients func(string) (uint64, []string, bool)
 	checkPrepareSize      bool // synchronous scans also prepare their own batches
 
-	skipKeys       func([utils.EventKeySize]byte) bool
-	shards         *shardScanRange
-	source         storage.IteratorSource
-	revision       uint64
-	shardRevisions *storage.TopicRevisionSnapshot
-	payload        scanPayloadAdmission
-	tracksRevision bool
+	skipKeys               func([utils.EventKeySize]byte) bool
+	shards                 *shardScanRange
+	source                 storage.IteratorSource
+	revision               uint64
+	shardRevisions         *storage.TopicRevisionSnapshot
+	payload                scanPayloadAdmission
+	tracksRevision         bool
+	snapshotRevision       uint64
+	sharedSnapshot         bool
+	tracksSnapshotRevision bool
 }
 
 type scanCursor struct {
@@ -105,6 +109,10 @@ func (s *discoveryScanner) collectDueRange(topic string, view InterestView, curs
 		cursor.after, cursor.upper = nil, nil
 		return false
 	}
+	revision, tracked := s.snapshotRevision, s.tracksSnapshotRevision
+	if !s.sharedSnapshot {
+		revision, tracked = eventRevision(s.db)
+	}
 	iter, err := s.discoverySource().NewIter(&storage.IterOptions{LowerBound: lower, UpperBound: upper})
 	if err != nil {
 		s.logger.Error("delivery iterator failed", zap.Error(err))
@@ -174,6 +182,7 @@ func (s *discoveryScanner) collectDueRange(topic string, view InterestView, curs
 			valid = iter.Next()
 			continue
 		}
+		payload.revision, payload.tracked = revision, tracked
 		msg := payload.message
 		now := time.Now().UnixMilli()
 		if isExpired(msg, now) {
@@ -230,17 +239,10 @@ func (s *discoveryScanner) collectMaintenance(cursor *scanCursor) (deliveryChunk
 	if !activeNow {
 		return chunk, cursor
 	}
-	prefix := []byte("metadata/delivery/")
 	if cursor == nil {
 		cursor = &scanCursor{}
 	}
-	lower := prefix
-	if len(cursor.after) > 0 {
-		lower = cursor.after
-	}
-	upper := append([]byte(nil), prefix...)
-	upper[len(upper)-1]++
-	iter, err := s.db.NewIter(&storage.IterOptions{LowerBound: lower, UpperBound: upper})
+	iter, err := s.db.NewIter(&storage.IterOptions{LowerBound: cursor.after})
 	if err != nil {
 		return chunk, cursor
 	}
@@ -258,16 +260,21 @@ func (s *discoveryScanner) collectMaintenance(cursor *scanCursor) (deliveryChunk
 		examined++
 		bytesRead += len(key) + len(value)
 		cursor.after = append(append([]byte(nil), key...), 0)
-		if len(key) != len(prefix)+utils.EventKeySize {
+		if len(key) != utils.EventKeySize {
 			valid = iter.Next()
 			continue
 		}
-		receiptEpoch, err := raft.DeliveryStateEpoch(value)
+		payload, receipt, err := repository.SplitStoredEvent(value)
+		if err != nil || len(receipt) == 0 {
+			valid = iter.Next()
+			continue
+		}
+		receiptEpoch, err := raft.DeliveryStateEpoch(receipt)
 		if err != nil || receiptEpoch >= epochNow {
 			valid = iter.Next()
 			continue
 		}
-		state, err := raft.UnmarshalDeliveryState(value)
+		state, err := raft.UnmarshalDeliveryState(receipt)
 		if err != nil {
 			valid = iter.Next()
 			continue
@@ -286,22 +293,15 @@ func (s *discoveryScanner) collectMaintenance(cursor *scanCursor) (deliveryChunk
 			}
 		}
 
-		eventKey := key[len(prefix):]
-		payload, closer, err := s.db.Get(eventKey)
-		if err != nil {
-			valid = iter.Next()
-			continue
-		}
 		var msg deliverypb.StoredMessageMetadata
 		err = proto.UnmarshalOptions{DiscardUnknown: true}.Unmarshal(payload, &msg)
-		_ = closer.Close()
 		if err != nil {
 			valid = iter.Next()
 			continue
 		}
 		epoch, recipients, active := s.maintenanceRecipients(msg.Topic)
 		if active && epoch > receiptEpoch {
-			item := raft.DeliveryPrepare{Key: append([]byte(nil), eventKey...), Epoch: epoch, Recipients: recipients}
+			item := raft.DeliveryPrepare{Key: append([]byte(nil), key...), Epoch: epoch, Recipients: recipients}
 			if commandSize.SizeWith(item) > s.limits.Bytes {
 				cursor.after = append([]byte(nil), key...)
 				break
@@ -349,6 +349,10 @@ func (s *discoveryScanner) preloadTopic(topic string, p *topicPreload, view Inte
 	var upper []byte
 	if !view.sharded {
 		upper = utils.DueUpperBound(hash, last)
+	}
+	revision, tracked := s.snapshotRevision, s.tracksSnapshotRevision
+	if !s.sharedSnapshot {
+		revision, tracked = eventRevision(s.db)
 	}
 	iter, err := openDiscoveryIterator(s.discoverySource(), view, hash, lower, upper, earliest, last, started.Add(s.limits.WorkTime), s.shards)
 	if err != nil {
@@ -401,6 +405,7 @@ func (s *discoveryScanner) preloadTopic(topic string, p *topicPreload, view Inte
 			payload, err := cachePayload(value)
 			if err == nil {
 				msg := payload.message
+				payload.revision, payload.tracked = revision, tracked
 				candidate.payload = payload
 				candidate.due = msg.EnqueuedAtUnixMs + msg.DelayMs
 				if candidate.due > nowMs && candidate.due <= horizon && !isExpired(msg, nowMs) {

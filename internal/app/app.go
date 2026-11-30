@@ -171,11 +171,6 @@ func (a *App) OpenRaft() error {
 func (a *App) StartRaft(join bool, onDeleteKeys func(keys [][]byte), onCompletedAttempts func([]raft.CompletedAttempt), onSnapshotRecovered func() error) error {
 	cfg := a.cfg
 	nh, metadataSvc := a.NodeHost, a.MetadataSvc
-	receiptCache := cfg.Delivery.ReceiptCache
-	receiptCacheBytes, err := receiptCache.Bytes()
-	if err != nil {
-		return fmt.Errorf("delivery.receiptCache.maxBytes: %w", err)
-	}
 
 	// Bootstrap records are per shard. A missing replica still needs the
 	// original bootstrap or join settings after an interrupted first start.
@@ -235,8 +230,8 @@ func (a *App) StartRaft(join bool, onDeleteKeys func(keys [][]byte), onCompleted
 
 	// Pass the fully-initialised EventRepository so the state machine uses the
 	// same monotonic ID counter and key schema as the standalone write path.
-	eventFactory := raft.NewEventStateMachineFactoryWithReceiptCache(
-		a.DB, a.Repositories.Events, onDeleteKeys, onCompletedAttempts, onSnapshotRecovered, a.Logger, receiptCacheBytes, receiptCache.MaxEntries,
+	eventFactory := raft.NewEventStateMachineFactoryWithCallbacks(
+		a.DB, a.Repositories.Events, onDeleteKeys, onCompletedAttempts, onSnapshotRecovered, a.Logger,
 	)
 	eventMembers, joinEvent := bootstrap(eventRC.ShardID)
 	if err := nh.StartOnDiskReplica(eventMembers, joinEvent, eventFactory, eventRC); err != nil {

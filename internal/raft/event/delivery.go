@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"maps"
 	"sort"
 	"strings"
 
+	"github.com/futureq-io/futureq/internal/repository"
 	"github.com/futureq-io/futureq/internal/storage"
 	"github.com/futureq-io/futureq/pkg/utils"
 	deliverypb "github.com/futureq-io/protocol/proto/go/delivery"
@@ -128,12 +128,8 @@ func UnmarshalPrepareDeliveryBatchCmd(cmd []byte) ([]DeliveryPrepare, error) {
 	return unmarshalProtoPrepares(cmd)
 }
 
-func DeliveryStateKey(key []byte) []byte {
-	return append([]byte("metadata/delivery/"), key...)
-}
-
 func ReadDeliveryState(db storage.DB, key []byte) (*DeliveryState, error) {
-	data, closer, err := db.Get(DeliveryStateKey(key))
+	data, closer, err := db.Get(key)
 	if errors.Is(err, storage.ErrNotFound) {
 		return nil, nil
 	}
@@ -141,7 +137,11 @@ func ReadDeliveryState(db storage.DB, key []byte) (*DeliveryState, error) {
 		return nil, err
 	}
 	defer closer.Close() //nolint:errcheck
-	return UnmarshalDeliveryState(data)
+	_, receipt, err := repository.SplitStoredEvent(data)
+	if err != nil || len(receipt) == 0 {
+		return nil, err
+	}
+	return UnmarshalDeliveryState(receipt)
 }
 
 func MarshalPrepareDeliveryCmd(key []byte, epoch uint64, recipients []string) ([]byte, error) {
@@ -156,28 +156,27 @@ func MarshalAckDeliveryBatchCmd(acks []DeliveryAck) ([]byte, error) {
 // deletes in one Dragonboat Update see each other, rather than stale DB reads.
 // Call Flush before committing the storage batch to persist final receipts.
 type DeliveryBatch struct {
-	subscriptions      map[string]*deliverypb.SubscriptionRecord
-	createdTopics      map[string]struct{}
-	db                 storage.DB
-	batch              storage.Batch
-	states             map[string]*DeliveryState
-	present            map[string]bool
-	dirty              map[string]bool
-	receipts           *receiptCache
-	standaloneReceipts *StandaloneReceiptCache
-	receiptHits        int
-	receiptMisses      int
-	archiveRefs        map[string]uint32
-	archiveEntries     map[string]bool
-	retryOwners        map[uint64]retryOwnerLease
-	completedAttempts  []CompletedAttempt
+	subscriptions     map[string]*deliverypb.SubscriptionRecord
+	createdTopics     map[string]struct{}
+	db                storage.DB
+	batch             storage.Batch
+	states            map[string]*DeliveryState
+	messages          map[string][]byte
+	dirty             map[string]bool
+	archiveRefs       map[string]uint32
+	archiveEntries    map[string]bool
+	retryOwners       map[uint64]retryOwnerLease
+	completedAttempts []CompletedAttempt
 }
 
 func NewDeliveryBatch(db storage.DB, batch storage.Batch) *DeliveryBatch {
-	return &DeliveryBatch{db: db, batch: batch, states: make(map[string]*DeliveryState), present: make(map[string]bool)}
+	return &DeliveryBatch{db: db, batch: batch, states: make(map[string]*DeliveryState), messages: make(map[string][]byte)}
 }
 
-func (b *DeliveryBatch) ObserveStore(key []byte) { b.present[string(key)] = true }
+func (b *DeliveryBatch) ObserveStore(key, message []byte, state *DeliveryState) {
+	b.messages[string(key)] = message
+	b.states[string(key)] = state
+}
 
 // CompletedAttempts returns token-scoped notifications to publish after commit.
 func (b *DeliveryBatch) CompletedAttempts() []CompletedAttempt { return b.completedAttempts }
@@ -197,10 +196,7 @@ func (b *DeliveryBatch) Delete(key []byte) error {
 	if err := b.batch.Delete(key); err != nil {
 		return err
 	}
-	if err := b.batch.Delete(DeliveryStateKey(key)); err != nil {
-		return err
-	}
-	b.present[string(key)] = false
+	delete(b.messages, string(key))
 	b.states[string(key)] = nil
 	delete(b.dirty, string(key))
 	return nil
@@ -237,43 +233,29 @@ func (b *DeliveryBatch) load(key []byte) (*DeliveryState, error) {
 	if state, ok := b.states[string(key)]; ok {
 		return state, nil
 	}
-	if b.receipts != nil || b.standaloneReceipts != nil {
-		var committed *DeliveryState
-		if b.receipts != nil {
-			committed = b.receipts.get(string(key))
-		} else {
-			committed = b.standaloneReceipts.get(string(key))
-		}
-		if committed != nil {
-			b.receiptHits++
-			state := *committed
-			// The roster is immutable. ACKs mutate the bitmap in the batch copy.
-			state.Acknowledged = bytes.Clone(state.Acknowledged)
-			state.attempts = maps.Clone(state.attempts) // attempt values are immutable
-			b.states[string(key)] = &state
-			return &state, nil
-		}
-		b.receiptMisses++
-	}
-	state, err := ReadDeliveryState(b.db, key)
-	if err == nil {
-		b.states[string(key)] = state
-	}
-	return state, err
-}
-
-func (b *DeliveryBatch) exists(key []byte) (bool, error) {
-	if present, ok := b.present[string(key)]; ok {
-		return present, nil
-	}
-	_, closer, err := b.db.Get(key)
+	data, closer, err := b.db.Get(key)
 	if errors.Is(err, storage.ErrNotFound) {
-		return false, nil
+		b.states[string(key)] = nil
+		return nil, nil
 	}
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	return true, closer.Close()
+	defer closer.Close() //nolint:errcheck
+	message, receipt, err := repository.SplitStoredEvent(data)
+	if err != nil {
+		return nil, err
+	}
+	var state *DeliveryState
+	if len(receipt) != 0 {
+		state, err = UnmarshalDeliveryState(receipt)
+		if err != nil {
+			return nil, err
+		}
+	}
+	b.messages[string(key)] = bytes.Clone(message)
+	b.states[string(key)] = state
+	return state, nil
 }
 
 func (b *DeliveryBatch) save(key []byte, state *DeliveryState) {
@@ -284,15 +266,14 @@ func (b *DeliveryBatch) save(key []byte, state *DeliveryState) {
 	b.dirty[string(key)] = true
 }
 
-// Flush serializes each surviving receipt once, after all commands in this
-// storage batch have updated the overlay. Deleted receipts require no encoding.
+// Flush writes each changed event once after all receipt mutations in the batch.
 func (b *DeliveryBatch) Flush() error {
 	for key := range b.dirty {
 		data, err := marshalDeliveryState(b.states[key])
 		if err != nil {
 			return err
 		}
-		if err := b.batch.Set(DeliveryStateKey([]byte(key)), data); err != nil {
+		if err := b.batch.Set([]byte(key), repository.EncodeStoredEvent(b.messages[key], data)); err != nil {
 			return err
 		}
 		delete(b.dirty, key)
@@ -416,9 +397,8 @@ func (b *DeliveryBatch) prepare(prepare DeliveryPrepare) (*DeliveryState, bool, 
 	if err != nil {
 		return nil, false, err
 	}
-	exists, err := b.exists(prepare.Key)
-	if err != nil || !exists {
-		return nil, false, err
+	if _, exists := b.messages[string(prepare.Key)]; !exists {
+		return nil, false, nil
 	}
 	if state == nil {
 		if len(prepare.Recipients) == 0 {

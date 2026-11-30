@@ -203,6 +203,7 @@ func (bb *boltBatch) Set(key, value []byte) error {
 }
 
 func (bb *boltBatch) Delete(key []byte) error {
+	bb.writes.add(key)
 	k := make([]byte, len(key))
 	copy(k, key)
 	bb.ops = append(bb.ops, boltOp{del: true, key: k})

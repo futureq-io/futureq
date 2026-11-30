@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -11,12 +12,44 @@ import (
 	"github.com/futureq-io/futureq/pkg/utils"
 	storagepb "github.com/futureq-io/protocol/proto/go/storage"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
 // LastIDKey persists the highest applied event ID. Snapshots include it
 // (full DB scan), so recovery restores it automatically.
 var LastIDKey = []byte("metadata/event-repo/last-id")
+
+// The broker prepends this private protobuf field to stored messages. Keeping
+// it first lets receipt-only readers skip the message bytes entirely. Ordinary
+// StoredMessage decoders ignore the field.
+const storedReceiptField protowire.Number = 50000
+
+var storedReceiptTag = protowire.AppendTag(nil, storedReceiptField, protowire.BytesType)
+
+func EncodeStoredEvent(message, receipt []byte) []byte {
+	if len(receipt) == 0 {
+		return message
+	}
+	data := make([]byte, 0, len(storedReceiptTag)+protowire.SizeBytes(len(receipt))+len(message))
+	data = append(data, storedReceiptTag...)
+	data = protowire.AppendBytes(data, receipt)
+	return append(data, message...)
+}
+
+// SplitStoredEvent returns slices into value. An event may have no receipt
+// before an internal prepare command establishes its recipients.
+func SplitStoredEvent(value []byte) (message, receipt []byte, err error) {
+	if !bytes.HasPrefix(value, storedReceiptTag) {
+		return value, nil, nil
+	}
+	body := value[len(storedReceiptTag):]
+	receipt, n := protowire.ConsumeBytes(body)
+	if n < 0 {
+		return nil, nil, protowire.ParseError(n)
+	}
+	return body[n:], receipt, nil
+}
 
 // EventRepository builds event keys and stores events.
 //
@@ -60,9 +93,9 @@ func (er *EventRepository) NextID() uint64 {
 	return er.nextID.Add(1)
 }
 
-// StoreWithBatch marshals msg and adds it to an existing Pebble batch using
+// StoreWithBatch marshals the message with its receipt and adds it to a batch using
 // the caller-supplied leader-assigned ID. It returns the 25-byte event key.
-func (er *EventRepository) StoreWithBatch(b storage.Batch, id uint64, msg *storagepb.StoredMessage) ([]byte, error) {
+func (er *EventRepository) StoreWithBatch(b storage.Batch, id uint64, msg *storagepb.StoredMessage, receipt []byte) ([]byte, error) {
 	fireAtMs := msg.EnqueuedAtUnixMs + msg.DelayMs
 	bucket := utils.CalculateBucket(fireAtMs, er.bucketSize)
 	topicHash := utils.TopicHash(msg.Topic)
@@ -73,7 +106,7 @@ func (er *EventRepository) StoreWithBatch(b storage.Batch, id uint64, msg *stora
 		return nil, fmt.Errorf("failed to marshal message for topic %q: %w", msg.Topic, err)
 	}
 
-	if err := b.Set(key, data); err != nil {
+	if err := b.Set(key, EncodeStoredEvent(data, receipt)); err != nil {
 		return nil, err
 	}
 

@@ -15,6 +15,7 @@ import (
 
 	"github.com/futureq-io/futureq/internal/metrics"
 	raft "github.com/futureq-io/futureq/internal/raft/event"
+	"github.com/futureq-io/futureq/internal/repository"
 	"github.com/futureq-io/futureq/internal/storage"
 	"github.com/futureq-io/futureq/pkg/raft/metadata"
 	"github.com/futureq-io/futureq/pkg/utils"
@@ -784,10 +785,7 @@ func (h *Hub) GroupsForTopic(topic string) []string {
 // workers. Existing receipts outlive the Hub, so a new process must start above
 // their epochs to retire its predecessor's ephemeral universal interests.
 func (h *Hub) RestoreStandaloneEpoch(db storage.DB) (err error) {
-	prefix := []byte("metadata/delivery/")
-	upper := append([]byte(nil), prefix...)
-	upper[len(upper)-1]++
-	iter, err := db.NewIter(&storage.IterOptions{LowerBound: prefix, UpperBound: upper})
+	iter, err := db.NewIter(nil)
 	if err != nil {
 		return err
 	}
@@ -798,7 +796,17 @@ func (h *Hub) RestoreStandaloneEpoch(db storage.DB) (err error) {
 	}()
 	var epoch uint64
 	for iter.First(); iter.Valid(); iter.Next() {
-		receiptEpoch, err := raft.DeliveryStateEpoch(iter.Value())
+		if len(iter.Key()) != utils.EventKeySize {
+			continue
+		}
+		_, receipt, err := repository.SplitStoredEvent(iter.Value())
+		if err != nil {
+			return fmt.Errorf("read standalone delivery epoch: %w", err)
+		}
+		if len(receipt) == 0 {
+			continue
+		}
+		receiptEpoch, err := raft.DeliveryStateEpoch(receipt)
 		if err != nil {
 			return fmt.Errorf("read standalone delivery epoch: %w", err)
 		}

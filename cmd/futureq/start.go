@@ -20,7 +20,6 @@ import (
 	"github.com/futureq-io/futureq/internal/config"
 	"github.com/futureq-io/futureq/internal/dispatcher"
 	"github.com/futureq-io/futureq/internal/metrics"
-	raft "github.com/futureq-io/futureq/internal/raft/event"
 	"github.com/futureq-io/futureq/pkg/log"
 	pb "github.com/futureq-io/protocol/proto/go"
 	"github.com/futureq-io/stormoar/v4/statemachine"
@@ -149,8 +148,6 @@ func startRun(cmd *cobra.Command, _ []string) {
 			defer cancel()
 			return a.NodeHost.SyncPropose(ctx, a.NodeHost.GetNoOPSession(cfg.Cluster.ShardID), cmd)
 		}
-	} else if maxBytes, _ := cfg.Delivery.ReceiptCache.MaxBytes.Bytes(); maxBytes > 0 {
-		ledger.StandaloneReceipts = raft.NewStandaloneReceiptCache(maxBytes, cfg.Delivery.ReceiptCache.MaxEntries)
 	}
 	deleter := dispatcher.NewDeleter(ledger, deleteInterval, logger)
 	deleter.AckQueueCapacity = cfg.Delivery.AckQueueCapacity

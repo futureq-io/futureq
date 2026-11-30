@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -126,7 +125,7 @@ type publishFailureBatch struct {
 }
 
 func (b *publishFailureBatch) Set(k, v []byte) error {
-	if strings.HasPrefix(string(k), "metadata/delivery/") {
+	if len(k) == utils.EventKeySize {
 		return errors.New("receipt write failure")
 	}
 	return b.Batch.Set(k, v)

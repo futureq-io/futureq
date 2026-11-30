@@ -121,9 +121,9 @@ func (s *EventRepositorySuite) TestStoreWithBatch_UsesSuppliedID() {
 	}
 
 	b := s.db.NewBatch()
-	key1, err := repo.StoreWithBatch(b, 7, msg)
+	key1, err := repo.StoreWithBatch(b, 7, msg, nil)
 	require.NoError(err)
-	key2, err := repo.StoreWithBatch(b, 8, msg)
+	key2, err := repo.StoreWithBatch(b, 8, msg, nil)
 	require.NoError(err)
 	require.NoError(b.Commit(storage.Sync))
 	require.NoError(b.Close())
@@ -151,7 +151,7 @@ func (s *EventRepositorySuite) TestStoreWithBatch_KeyLayout() {
 	}
 
 	b := s.db.NewBatch()
-	key, err := repo.StoreWithBatch(b, 1, msg)
+	key, err := repo.StoreWithBatch(b, 1, msg, nil)
 	require.NoError(err)
 	require.NoError(b.Commit(storage.Sync))
 	require.NoError(b.Close())
@@ -175,7 +175,8 @@ func (s *EventRepositorySuite) TestStoreWithBatch_StoredValueIsMarshalledMessage
 	}
 
 	b := s.db.NewBatch()
-	key, err := repo.StoreWithBatch(b, 1, msg)
+	receipt := []byte("receipt")
+	key, err := repo.StoreWithBatch(b, 1, msg, receipt)
 	require.NoError(err)
 	require.NoError(b.Commit(storage.Sync))
 	require.NoError(b.Close())
@@ -183,6 +184,13 @@ func (s *EventRepositorySuite) TestStoreWithBatch_StoredValueIsMarshalledMessage
 	val, closer, err := s.db.Get(key)
 	require.NoError(err)
 	defer closer.Close()
+
+	body, storedReceipt, err := SplitStoredEvent(val)
+	require.NoError(err)
+	require.Equal(receipt, storedReceipt)
+	expected, err := proto.Marshal(msg)
+	require.NoError(err)
+	require.Equal(expected, body)
 
 	var decoded storagepb.StoredMessage
 	require.NoError(proto.Unmarshal(val, &decoded))
@@ -204,7 +212,7 @@ func (s *EventRepositorySuite) TestStoreWithBatch_IndexesAreStored() {
 	}
 
 	b := s.db.NewBatch()
-	key, err := repo.StoreWithBatch(b, 1, msg)
+	key, err := repo.StoreWithBatch(b, 1, msg, nil)
 	require.NoError(err)
 	require.NoError(b.Commit(storage.Sync))
 	require.NoError(b.Close())
@@ -288,7 +296,7 @@ func (s *EventRepositorySuite) TestDeleteWithBatch_RemovesKey() {
 	key, err := repo.StoreWithBatch(b1, 1, &storagepb.StoredMessage{
 		Topic:            "del-topic",
 		EnqueuedAtUnixMs: 5000,
-	})
+	}, nil)
 	require.NoError(err)
 	require.NoError(b1.Commit(storage.Sync))
 	require.NoError(b1.Close())

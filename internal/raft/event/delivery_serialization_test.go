@@ -1,7 +1,6 @@
 package raft
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"github.com/futureq-io/protocol/proto/go/delivery"
@@ -10,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/futureq-io/futureq/internal/repository"
 	"github.com/futureq-io/futureq/internal/storage"
 	"github.com/futureq-io/futureq/pkg/utils"
 	"github.com/futureq-io/stormoar/v4/statemachine"
@@ -85,7 +85,7 @@ type receiptWriteBatch struct {
 }
 
 func (b *receiptWriteBatch) Set(key, value []byte) error {
-	if bytes.HasPrefix(key, []byte("metadata/delivery/")) {
+	if _, receipt, _ := repository.SplitStoredEvent(value); len(receipt) > 0 {
 		if b.db.fail != nil {
 			return b.db.fail
 		}
@@ -134,9 +134,9 @@ func TestDeliveryCoalescesReceiptsAcrossRaftEntries(t *testing.T) {
 			require.NoError(t, err)
 			if complete {
 				require.Nil(t, state)
-				require.Zero(t, observed.sets[string(DeliveryStateKey(key))], "completed receipts need no storage encoding")
+				require.Zero(t, observed.sets[string(key)], "completed receipts need no storage encoding")
 			} else {
-				require.Equal(t, 1, observed.sets[string(DeliveryStateKey(key))], "one final receipt write across all commands")
+				require.Equal(t, 1, observed.sets[string(key)], "one final receipt write across all commands")
 				require.Equal(t, uint64(2), state.Epoch)
 				require.False(t, state.Needs("g:a"))
 				require.False(t, state.Needs("g:b"))
