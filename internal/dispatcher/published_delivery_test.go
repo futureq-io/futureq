@@ -438,8 +438,8 @@ func (db *publishedReceiptReadDB) Get(key []byte) ([]byte, io.Closer, error) {
 	return db.DB.Get(key)
 }
 
-func (db *publishedReceiptReadDB) CacheRevision() uint64 {
-	return db.DB.(storage.CacheRevisioner).CacheRevision()
+func (db *publishedReceiptReadDB) EventCache() *storage.EventCache {
+	return storage.EventCacheFor(db.DB)
 }
 
 func (s *PublishedDeliverySuite) TestPublishedDispatchReusesScannedReceiptUntilEventChanges() {
@@ -448,6 +448,7 @@ func (s *PublishedDeliverySuite) TestPublishedDispatchReusesScannedReceiptUntilE
 			d, ledger := newPreloadTest(&s.Suite, "pebble")
 			d.PrepareBatch = nil
 			d.PublishedReceipts = true
+			storage.ConfigureEventCache(d.db, d.PreloadMaxMessages)
 			ch := make(chan *pb.QueueMessage, 1)
 			d.hub.Register("local", "orders", "workers", ch)
 			now := time.Now().UnixMilli()
@@ -469,19 +470,16 @@ func (s *PublishedDeliverySuite) TestPublishedDispatchReusesScannedReceiptUntilE
 			chunk := d.collectScheduledTopic("orders", now)
 			s.Require().Len(chunk.items, 1)
 			observed := &publishedReceiptReadDB{DB: d.db}
-			d.db = observed
+			d.db, ledger.db = observed, observed
 			states, err := d.prepareChunk(context.Background(), chunk)
 			s.Require().NoError(err)
 			s.Require().Zero(observed.reads)
+			putPipelineEvent(&s.Suite, d, "unrelated", 100, now-1000)
 			if mode == "acknowledged" {
 				s.Require().NoError(ledger.Acknowledge([]raft.DeliveryAck{{Key: key, Recipient: "g:workers"}}))
 			}
 			sent := d.deliverChunk(chunk, states)
-			if mode == "acknowledged" {
-				s.Require().Equal(1, observed.reads, "revalidation reads the updated event once")
-			} else {
-				s.Require().Zero(observed.reads, "the scan already read the event and receipt")
-			}
+			s.Require().Zero(observed.reads, "the current per-event cache supplies dispatch and ACK apply")
 			if mode == "pending" {
 				s.Require().Equal(1, sent)
 				s.Require().Len(ch, 1)
@@ -492,6 +490,65 @@ func (s *PublishedDeliverySuite) TestPublishedDispatchReusesScannedReceiptUntilE
 			}
 		})
 	}
+}
+
+func (s *PublishedDeliverySuite) TestPublishedAcknowledgementsReuseSentEvent() {
+	for _, engine := range []string{"pebble", "bolt"} {
+		s.Run(engine, func() {
+			d, ledger := newPreloadTest(&s.Suite, engine)
+			d.PrepareBatch = nil
+			d.PublishedReceipts = true
+			storage.ConfigureEventCache(d.db, d.PreloadMaxMessages)
+			a, b := make(chan *pb.QueueMessage, 1), make(chan *pb.QueueMessage, 1)
+			d.hub.Register("worker-a", "orders", "a", a)
+			d.hub.Register("worker-b", "orders", "b", b)
+			now := time.Now().UnixMilli()
+			key := putPublishedEvent(&s.Suite, d, 1, now-1000, []string{"g:a", "g:b"})
+			observed := &publishedReceiptReadDB{DB: d.db}
+			d.db, ledger.db = observed, observed
+			s.Require().Equal(1, d.dispatchAll())
+			s.Require().True(d.hub.BeginSend("worker-a", <-a))
+			s.Require().True(d.hub.BeginSend("worker-b", <-b))
+
+			s.Require().NoError(ledger.Acknowledge([]raft.DeliveryAck{{Key: key, Recipient: "g:a"}}))
+			s.Require().Zero(observed.reads)
+			value, closer, err := observed.DB.Get(key)
+			s.Require().NoError(err)
+			body, _, err := repository.SplitStoredEvent(value)
+			s.Require().NoError(err)
+			var stored storagepb.StoredMessage
+			s.Require().NoError(proto.Unmarshal(body, &stored))
+			s.Require().NoError(closer.Close())
+			s.Require().Equal([]byte("payload"), stored.Payload)
+			state, err := raft.ReadDeliveryState(observed.DB, key)
+			s.Require().NoError(err)
+			s.Require().False(state.Needs("g:a"))
+			s.Require().True(state.Needs("g:b"))
+
+			s.Require().NoError(ledger.Acknowledge([]raft.DeliveryAck{{Key: key, Recipient: "g:b"}}))
+			s.Require().Zero(observed.reads, "the final ACK never loads or copies the stored payload")
+			_, _, err = observed.DB.Get(key)
+			s.Require().ErrorIs(err, storage.ErrNotFound)
+		})
+	}
+}
+
+func (s *PublishedDeliverySuite) TestPublishedBufferedSendRechecksOnlyItsRecipient() {
+	d, ledger := newPreloadTest(&s.Suite, "pebble")
+	d.PrepareBatch = nil
+	d.PublishedReceipts = true
+	storage.ConfigureEventCache(d.db, d.PreloadMaxMessages)
+	a, b := make(chan *pb.QueueMessage, 1), make(chan *pb.QueueMessage, 1)
+	d.hub.Register("worker-a", "orders", "a", a)
+	d.hub.Register("worker-b", "orders", "b", b)
+	key := putPublishedEvent(&s.Suite, d, 1, time.Now().Add(-time.Second).UnixMilli(), []string{"g:a", "g:b"})
+	observed := &publishedReceiptReadDB{DB: d.db}
+	d.db, ledger.db = observed, observed
+	s.Require().Equal(1, d.dispatchAll())
+	s.Require().NoError(ledger.Acknowledge([]raft.DeliveryAck{{Key: key, Recipient: "g:a"}}))
+	s.Require().False(d.hub.BeginSend("worker-a", <-a), "a committed ACK fences a buffered delivery")
+	s.Require().True(d.hub.BeginSend("worker-b", <-b), "another recipient still needs the event")
+	s.Require().Zero(observed.reads)
 }
 
 func (s *PublishedDeliverySuite) TestPublishedDispatchReportsReceiptReadFailureAndContinues() {

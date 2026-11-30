@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
@@ -31,6 +32,89 @@ type DBContractSuite struct {
 func TestDBContract(t *testing.T) {
 	// Placeholder so this file is a valid test target; real suites are
 	// registered by the per-engine files below.
+}
+
+type eventCommitHook struct {
+	Batch
+	beforeCommit func() error
+}
+
+func (b *eventCommitHook) Commit(mode SyncMode) error {
+	if err := b.beforeCommit(); err != nil {
+		return err
+	}
+	return b.Batch.Commit(mode)
+}
+
+func (s *DBContractSuite) TestEventCacheFencesCommitAndKeepsOtherKeysCurrent() {
+	ConfigureEventCache(s.db, 2)
+	cache := EventCacheFor(s.db)
+	require := s.Require()
+	key, other := utils.EventKey(1, 2, 1), utils.EventKey(1, 3, 2)
+	batch := s.db.NewBatch()
+	require.NoError(batch.Set(key, []byte("old")))
+	require.NoError(batch.Set(other, []byte("other")))
+	require.NoError(batch.Commit(Sync))
+	require.NoError(batch.Close())
+	_, oldVersion, hit, err := cache.Load(s.db, key)
+	require.NoError(err)
+	require.False(hit)
+	_, otherVersion, _, err := cache.Load(s.db, other)
+	require.NoError(err)
+	snapshotRevision := cache.Revision()
+
+	// Hook the native batch below the cache wrapper so this runs after
+	// pending keys are marked and before the database can see the write.
+	batch = s.db.NewBatch()
+	event := batch.(*eventBatch)
+	failure := errors.New("storage commit failed")
+	event.Batch = &eventCommitHook{Batch: event.Batch, beforeCommit: func() error {
+		require.Empty(cache.Lookup(key))
+		_, _, _, err := cache.Load(s.db, key)
+		require.ErrorIs(err, ErrEventUpdating)
+		cache.WithCurrent(key, oldVersion, func() { s.Fail("used a receipt during mutation") })
+		called := false
+		cache.WithCurrent(other, otherVersion, func() { called = true })
+		require.True(called)
+		return failure
+	}}
+	require.NoError(batch.Set(key, []byte("new")))
+	require.ErrorIs(batch.Commit(Sync), failure)
+	require.NoError(batch.Close())
+	require.Nil(cache.Observe(key, []byte("old"), snapshotRevision), "an old snapshot cannot refill the cache")
+	value, retryVersion, hit, err := cache.Load(s.db, key)
+	require.NoError(err)
+	require.False(hit)
+	require.NotSame(oldVersion, retryVersion)
+	require.Equal([]byte("old"), value)
+
+	batch = s.db.NewBatch()
+	defer batch.Close()
+	require.NoError(batch.Set(key, []byte("new")))
+	require.NoError(batch.Commit(Sync))
+	require.Equal([]byte("new"), cache.Lookup(key))
+	cache.WithCurrent(key, retryVersion, func() { s.Fail("used a receipt replaced by commit") })
+}
+
+func (s *DBContractSuite) TestEventCacheUsesConfiguredPreloadCount() {
+	require := s.Require()
+	require.Nil(EventCacheFor(s.db))
+	for _, preloadMaxMessages := range []int{1, 3} {
+		ConfigureEventCache(s.db, preloadMaxMessages)
+		cache := EventCacheFor(s.db)
+		require.NotNil(cache)
+		keys := make([][]byte, preloadMaxMessages+1)
+		for i := range keys {
+			keys[i] = utils.EventKey(1, 2, uint64(i))
+			cache.Observe(keys[i], []byte("event"), cache.Revision())
+		}
+		require.Nil(cache.Lookup(keys[0]), "cache evicts at the configured message count")
+		for _, key := range keys[1:] {
+			require.Equal([]byte("event"), cache.Lookup(key))
+		}
+	}
+	ConfigureEventCache(s.db, 0)
+	require.Nil(EventCacheFor(s.db))
 }
 
 func (s *DBContractSuite) TestTopicCacheRevisionTracksSuccessfulEventWrites() {

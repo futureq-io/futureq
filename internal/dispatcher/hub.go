@@ -187,7 +187,14 @@ type groupDeliveryKey struct {
 	key   string
 }
 
+type queuedEvent struct {
+	cache   *storage.EventCache
+	db      storage.DB
+	version *storage.EventVersion
+}
+
 type deliveryRecord struct {
+	event      *queuedEvent
 	message    *pb.QueueMessage
 	topic      string
 	group      string
@@ -421,6 +428,10 @@ func (h *Hub) DispatchToTopic(topic string, msg *pb.QueueMessage, deliveryTag []
 // DispatchPrepared skips interests already completed in the durable manifest.
 // A nil manifest retains the Hub's direct-use behavior for callers without a ledger.
 func (h *Hub) DispatchPrepared(topic string, msg *pb.QueueMessage, deliveryTag []byte, manifest *raft.DeliveryState) []string {
+	return h.dispatchPrepared(topic, msg, deliveryTag, manifest, nil)
+}
+
+func (h *Hub) dispatchPrepared(topic string, msg *pb.QueueMessage, deliveryTag []byte, manifest *raft.DeliveryState, event *queuedEvent) []string {
 	h.deliveryMu.RLock()
 	defer h.deliveryMu.RUnlock()
 	if !h.permitted() {
@@ -487,7 +498,7 @@ func (h *Hub) DispatchPrepared(topic string, msg *pb.QueueMessage, deliveryTag [
 			selected = h.strategy.Select(consumers, msg)
 			eligible = consumers
 		}
-		if selected != nil && h.trySendGroup(selected, eligible, msg, deliveryTag) {
+		if selected != nil && h.trySendGroup(selected, eligible, msg, deliveryTag, event) {
 			sentTo = append(sentTo, gid)
 		}
 	}
@@ -497,7 +508,7 @@ func (h *Hub) DispatchPrepared(topic string, msg *pb.QueueMessage, deliveryTag [
 		if manifest != nil && !manifest.Ready(metadata.DeliveryRecipient("", c.ID)) {
 			continue
 		}
-		if h.trySend(c, msg, deliveryTag) == sendAccepted {
+		if h.trySend(c, msg, deliveryTag, event) == sendAccepted {
 			sentTo = append(sentTo, "")
 		}
 	}
@@ -549,20 +560,20 @@ const (
 	sendWorkerAtLimit
 )
 
-func (h *Hub) trySendGroup(selected *ConsumerEntry, eligible []*ConsumerEntry, msg *pb.QueueMessage, deliveryTag []byte) bool {
+func (h *Hub) trySendGroup(selected *ConsumerEntry, eligible []*ConsumerEntry, msg *pb.QueueMessage, deliveryTag []byte, event *queuedEvent) bool {
 	reservation := groupDeliveryKey{topic: selected.Topic, group: selected.Group, key: string(deliveryTag)}
 	h.inFlightMu.Lock()
-	outcome := h.trySendGroupLocked(selected, eligible, msg, deliveryTag, reservation)
+	outcome := h.trySendGroupLocked(selected, eligible, msg, deliveryTag, reservation, event)
 	h.inFlightMu.Unlock()
 	h.reportSendRejection(selected, outcome)
 	return outcome == sendAccepted
 }
 
-func (h *Hub) trySendGroupLocked(selected *ConsumerEntry, eligible []*ConsumerEntry, msg *pb.QueueMessage, deliveryTag []byte, reservation groupDeliveryKey) sendOutcome {
+func (h *Hub) trySendGroupLocked(selected *ConsumerEntry, eligible []*ConsumerEntry, msg *pb.QueueMessage, deliveryTag []byte, reservation groupDeliveryKey, event *queuedEvent) sendOutcome {
 	if _, exists := h.groupInFlight[reservation]; exists {
 		return sendAlreadyInFlight
 	}
-	outcome := h.enqueueLocked(selected, msg, deliveryTag, reservation)
+	outcome := h.enqueueLocked(selected, msg, deliveryTag, reservation, event)
 	if outcome == sendAccepted || outcome == sendAlreadyInFlight || len(eligible) <= 1 {
 		return outcome
 	}
@@ -580,7 +591,7 @@ func (h *Hub) trySendGroupLocked(selected *ConsumerEntry, eligible []*ConsumerEn
 		if worker == selected {
 			continue
 		}
-		switch result := h.enqueueLocked(worker, msg, deliveryTag, reservation); result {
+		switch result := h.enqueueLocked(worker, msg, deliveryTag, reservation, event); result {
 		case sendAccepted, sendAlreadyInFlight:
 			return result
 		case sendQueueFull:
@@ -591,10 +602,10 @@ func (h *Hub) trySendGroupLocked(selected *ConsumerEntry, eligible []*ConsumerEn
 }
 
 // trySend delivers to an independent universal recipient.
-func (h *Hub) trySend(c *ConsumerEntry, msg *pb.QueueMessage, deliveryTag []byte) sendOutcome {
+func (h *Hub) trySend(c *ConsumerEntry, msg *pb.QueueMessage, deliveryTag []byte, event *queuedEvent) sendOutcome {
 	reservation := groupDeliveryKey{key: string(deliveryTag)}
 	h.inFlightMu.Lock()
-	outcome := h.enqueueLocked(c, msg, deliveryTag, reservation)
+	outcome := h.enqueueLocked(c, msg, deliveryTag, reservation, event)
 	h.inFlightMu.Unlock()
 	h.reportSendRejection(c, outcome)
 	return outcome
@@ -602,7 +613,7 @@ func (h *Hub) trySend(c *ConsumerEntry, msg *pb.QueueMessage, deliveryTag []byte
 
 // enqueueLocked publishes the delivery and installs its reservation while
 // the caller holds inFlightMu. A group checks that reservation before trying workers.
-func (h *Hub) enqueueLocked(c *ConsumerEntry, msg *pb.QueueMessage, deliveryTag []byte, reservation groupDeliveryKey) sendOutcome {
+func (h *Hub) enqueueLocked(c *ConsumerEntry, msg *pb.QueueMessage, deliveryTag []byte, reservation groupDeliveryKey, event *queuedEvent) sendOutcome {
 	records := h.deliveryRecords[c.ID]
 	// A fast sender with stalled ACKs must not turn a bounded channel into an
 	// unbounded retry map. Expiry or ACK releases one of these fixed slots.
@@ -632,7 +643,10 @@ func (h *Hub) enqueueLocked(c *ConsumerEntry, msg *pb.QueueMessage, deliveryTag 
 			records = make(map[string]deliveryRecord)
 			h.deliveryRecords[c.ID] = records
 		}
-		records[reservation.key] = deliveryRecord{message: queued, topic: c.Topic, group: c.Group, expires: time.Now().Add(h.inFlightTimeout), epoch: h.permitEpoch}
+		if event != nil {
+			event.version.Retain()
+		}
+		records[reservation.key] = deliveryRecord{event: event, message: queued, topic: c.Topic, group: c.Group, expires: time.Now().Add(h.inFlightTimeout), epoch: h.permitEpoch}
 		if reservation.group != "" {
 			h.groupInFlight[reservation] = c.ID
 		}
@@ -665,6 +679,9 @@ func (h *Hub) reportSendRejection(c *ConsumerEntry, outcome sendOutcome) {
 // The caller must hold inFlightMu.
 func (h *Hub) removeDeliveryRecordLocked(consumerID, key string) {
 	if record, exists := h.deliveryRecords[consumerID][key]; exists {
+		if record.event != nil {
+			record.event.version.Release()
+		}
 		delete(h.deliveryRecords[consumerID], key)
 		if record.group != "" {
 			reservation := groupDeliveryKey{topic: record.topic, group: record.group, key: key}
@@ -1045,11 +1062,38 @@ func (h *Hub) PermitNeedsRenewal(budget time.Duration) bool {
 // attempt. ACKs are accepted only after this point. The in-flight drain keeps
 // rebalances safe while the network send runs outside these locks.
 func (h *Hub) BeginSend(consumerID string, msg *pb.QueueMessage) bool {
-	return h.beginSend(consumerID, msg, nil, time.Time{})
+	h.inFlightMu.Lock()
+	record := h.deliveryRecords[consumerID][string(msg.DeliveryTag)]
+	h.inFlightMu.Unlock()
+	if record.message != msg {
+		return false
+	}
+	event := record.event
+	if event == nil {
+		return h.beginSend(consumerID, msg, nil, time.Time{}, nil)
+	}
+	var allowed bool
+	if event.cache.WithCurrent(msg.DeliveryTag, event.version, func() {
+		allowed = h.beginSend(consumerID, msg, nil, time.Time{}, nil)
+	}) {
+		return allowed
+	}
+	value, version, _, err := event.cache.Load(event.db, msg.DeliveryTag)
+	if err != nil {
+		return false
+	}
+	receipt, err := raft.DeliveryStateFromEvent(value)
+	if err != nil || !receipt.Ready(metadata.DeliveryRecipient(record.group, consumerID)) {
+		return false
+	}
+	event.cache.WithCurrent(msg.DeliveryTag, version, func() {
+		allowed = h.beginSend(consumerID, msg, nil, time.Time{}, version)
+	})
+	return allowed
 }
 
 func (h *Hub) BeginRetrySend(consumerID string, msg *pb.QueueMessage, token []byte, deadline time.Time) bool {
-	return h.beginSend(consumerID, msg, token, deadline)
+	return h.beginSend(consumerID, msg, token, deadline, nil)
 }
 
 // ActivateRetrySend starts the ACK window after durable authorization.
@@ -1072,7 +1116,7 @@ func (h *Hub) ActivateRetrySend(consumerID string, msg *pb.QueueMessage, token [
 	return true
 }
 
-func (h *Hub) beginSend(consumerID string, msg *pb.QueueMessage, token []byte, deadline time.Time) bool {
+func (h *Hub) beginSend(consumerID string, msg *pb.QueueMessage, token []byte, deadline time.Time, version *storage.EventVersion) bool {
 	h.deliveryMu.RLock()
 	defer h.deliveryMu.RUnlock()
 	if !h.permitted() {
@@ -1090,6 +1134,13 @@ func (h *Hub) beginSend(consumerID string, msg *pb.QueueMessage, token []byte, d
 	}
 	if time.Now().UnixMilli() < msg.EnqueuedAtUnixMs+msg.DelayMs {
 		return false
+	}
+	if version != nil {
+		event := *record.event
+		version.Retain()
+		event.version.Release()
+		event.version = version
+		record.event = &event
 	}
 	record.sending = true
 	// The queue has its own bounded lifetime. Once a send starts, grant a full

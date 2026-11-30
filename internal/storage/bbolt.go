@@ -36,6 +36,7 @@ type BoltConfig struct {
 
 // boltDB wraps *bolt.DB and implements storage.DB.
 type boltDB struct {
+	events   *EventCache
 	revision atomic.Uint64
 	topics   topicRevisions
 	db       *bolt.DB
@@ -93,7 +94,11 @@ func (b *boltDB) Get(key []byte) ([]byte, io.Closer, error) {
 // NewBatch returns a boltBatch that accumulates Set/Delete operations and
 // applies them in a single read-write transaction on Commit.
 func (b *boltDB) NewBatch() Batch {
-	return &boltBatch{db: b.db, bucket: b.bucket, revision: &b.revision, topics: &b.topics}
+	batch := &boltBatch{db: b.db, bucket: b.bucket, revision: &b.revision, topics: &b.topics}
+	if b.events == nil {
+		return batch
+	}
+	return &eventBatch{Batch: batch, cache: b.events}
 }
 
 // NewIter opens a read-only transaction and returns an iterator over the bucket.
@@ -337,6 +342,8 @@ var (
 	_ Batch    = (*boltBatch)(nil)
 	_ Iterator = (*boltIterator)(nil)
 )
+
+func (b *boltDB) EventCache() *EventCache { return b.events }
 
 func (b *boltDB) CacheRevision() uint64 { return b.revision.Load() }
 

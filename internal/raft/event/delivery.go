@@ -137,6 +137,11 @@ func ReadDeliveryState(db storage.DB, key []byte) (*DeliveryState, error) {
 		return nil, err
 	}
 	defer closer.Close() //nolint:errcheck
+	return DeliveryStateFromEvent(data)
+}
+
+// DeliveryStateFromEvent decodes the receipt without copying the payload.
+func DeliveryStateFromEvent(data []byte) (*DeliveryState, error) {
 	_, receipt, err := repository.SplitStoredEvent(data)
 	if err != nil || len(receipt) == 0 {
 		return nil, err
@@ -233,15 +238,23 @@ func (b *DeliveryBatch) load(key []byte) (*DeliveryState, error) {
 	if state, ok := b.states[string(key)]; ok {
 		return state, nil
 	}
-	data, closer, err := b.db.Get(key)
-	if errors.Is(err, storage.ErrNotFound) {
-		b.states[string(key)] = nil
-		return nil, nil
+	var data []byte
+	if events := storage.EventCacheFor(b.db); events != nil {
+		data = events.Lookup(key)
 	}
-	if err != nil {
-		return nil, err
+	cached := data != nil
+	if !cached {
+		value, closer, err := b.db.Get(key)
+		if errors.Is(err, storage.ErrNotFound) {
+			b.states[string(key)] = nil
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		defer closer.Close() //nolint:errcheck
+		data = value
 	}
-	defer closer.Close() //nolint:errcheck
 	message, receipt, err := repository.SplitStoredEvent(data)
 	if err != nil {
 		return nil, err
@@ -253,7 +266,10 @@ func (b *DeliveryBatch) load(key []byte) (*DeliveryState, error) {
 			return nil, err
 		}
 	}
-	b.messages[string(key)] = bytes.Clone(message)
+	if !cached {
+		message = bytes.Clone(message)
+	}
+	b.messages[string(key)] = message
 	b.states[string(key)] = state
 	return state, nil
 }

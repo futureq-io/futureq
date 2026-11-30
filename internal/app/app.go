@@ -86,6 +86,7 @@ func Init(cfg *config.Config, logger *zap.Logger) (*App, error) {
 		}
 	}
 
+	storage.ConfigureEventCache(s, cfg.Delivery.PreloadMaxMessages)
 	a.DB = s
 	a.Subscriptions = subscriptions.New(s, cfg.Delivery.Subscriptions.DisconnectTimeout, logger)
 	if cfg.Delivery.Subscriptions.RenewalWorkers > 0 {

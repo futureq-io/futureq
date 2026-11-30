@@ -135,6 +135,7 @@ func (s *discoveryScanner) collectDueRange(topic string, view InterestView, curs
 		}
 		cursor.upper = append(append([]byte(nil), iter.Key()...), 0)
 	}
+	events := storage.EventCacheFor(s.db)
 	valid := iter.First()
 	for valid {
 		// Iterator setup may consume the entire time budget. Examine one key
@@ -183,6 +184,9 @@ func (s *discoveryScanner) collectDueRange(topic string, view InterestView, curs
 			continue
 		}
 		payload.revision, payload.tracked = revision, tracked
+		if events != nil && payload.receipt != nil {
+			payload.version = events.Observe(key, value, revision)
+		}
 		msg := payload.message
 		now := time.Now().UnixMilli()
 		if isExpired(msg, now) {
@@ -361,6 +365,7 @@ func (s *discoveryScanner) preloadTopic(topic string, p *topicPreload, view Inte
 	}
 	defer iter.Close() //nolint:errcheck
 	examined, bytesRead := 0, 0
+	events := storage.EventCacheFor(s.db)
 	valid := iter.First()
 	for valid {
 		if s.payload.full() || loaded >= slots || examined >= s.limits.Examined || bytesRead >= s.limits.Bytes ||
@@ -406,6 +411,9 @@ func (s *discoveryScanner) preloadTopic(topic string, p *topicPreload, view Inte
 			if err == nil {
 				msg := payload.message
 				payload.revision, payload.tracked = revision, tracked
+				if events != nil && payload.receipt != nil {
+					payload.version = events.Observe(key, value, revision)
+				}
 				candidate.payload = payload
 				candidate.due = msg.EnqueuedAtUnixMs + msg.DelayMs
 				if candidate.due > nowMs && candidate.due <= horizon && !isExpired(msg, nowMs) {

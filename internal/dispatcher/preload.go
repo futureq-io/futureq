@@ -29,6 +29,7 @@ type cachedPayload struct {
 	receipt  *raft.DeliveryState
 	revision uint64
 	tracked  bool
+	version  *storage.EventVersion
 }
 
 func cachePayload(value []byte) (cachedPayload, error) {
@@ -56,6 +57,9 @@ func decodePayload(value []byte, stage string) (cachedPayload, error) {
 }
 
 func eventRevision(db storage.DB) (uint64, bool) {
+	if events := storage.EventCacheFor(db); events != nil {
+		return events.Revision(), true
+	}
 	if revision, ok := db.(storage.CacheRevisioner); ok {
 		return revision.CacheRevision(), true
 	}

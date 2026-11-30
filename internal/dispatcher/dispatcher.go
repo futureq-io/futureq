@@ -340,6 +340,10 @@ func (d *Dispatcher) deliverChunk(chunk deliveryChunk, states map[string]*raft.D
 	}()
 	preparedReceipts := d.PrepareBatch != nil || d.PrepareDelivery != nil
 	usesReceipts := d.PublishedReceipts || preparedReceipts
+	var events *storage.EventCache
+	if d.PublishedReceipts {
+		events = storage.EventCacheFor(d.db)
+	}
 	validationTime := chunk.validationTime
 	var receiptReadTime time.Duration
 	if d.PublishedReceipts {
@@ -376,7 +380,32 @@ func (d *Dispatcher) deliverChunk(chunk deliveryChunk, states map[string]*raft.D
 		current := payload.receipt
 		var err error
 		var readStarted time.Time
-		if msg != nil && usesReceipts {
+		var version *storage.EventVersion
+		if events != nil {
+			var value []byte
+			var hit bool
+			started := time.Now()
+			value, version, hit, err = events.Load(d.db, item.Key)
+			if !hit {
+				readStarted = started
+			}
+			if err == nil {
+				switch {
+				case version == payload.version && msg != nil:
+					metrics.DeliveryPayloadCacheTotal.WithLabelValues("cache").Inc()
+				case msg != nil:
+					metrics.DeliveryPayloadCacheTotal.WithLabelValues("cache").Inc()
+					current, err = raft.DeliveryStateFromEvent(value)
+				default:
+					metrics.DeliveryPayloadCacheTotal.WithLabelValues("fallback").Inc()
+					if !hit {
+						metrics.DeliveryPayloadReadsTotal.Inc()
+					}
+					payload, err = decodePayload(value, "delivery")
+					msg, current = payload.message, payload.receipt
+				}
+			}
+		} else if msg != nil && usesReceipts {
 			metrics.DeliveryPayloadCacheTotal.WithLabelValues("cache").Inc()
 			revision, tracked := eventRevision(d.db)
 			if !d.PublishedReceipts || !tracked || !payload.tracked || revision != payload.revision {
@@ -395,7 +424,7 @@ func (d *Dispatcher) deliverChunk(chunk deliveryChunk, states map[string]*raft.D
 			validationTime += elapsed
 			receiptReadTime += elapsed
 		}
-		if errors.Is(err, storage.ErrNotFound) {
+		if errors.Is(err, storage.ErrNotFound) || errors.Is(err, storage.ErrEventUpdating) {
 			continue
 		}
 		if err != nil {
@@ -427,7 +456,15 @@ func (d *Dispatcher) deliverChunk(chunk deliveryChunk, states map[string]*raft.D
 		if chunk.generation != nil && !chunk.generation.Load() {
 			break
 		}
-		sentTo := d.hub.DispatchPrepared(chunk.topic, queued, item.Key, manifest)
+		var sentTo []string
+		if events == nil {
+			sentTo = d.hub.DispatchPrepared(chunk.topic, queued, item.Key, manifest)
+		} else {
+			events.WithCurrent(item.Key, version, func() {
+				event := &queuedEvent{cache: events, db: d.db, version: version}
+				sentTo = d.hub.dispatchPrepared(chunk.topic, queued, item.Key, manifest, event)
+			})
+		}
 		if len(sentTo) == 0 {
 			continue
 		}

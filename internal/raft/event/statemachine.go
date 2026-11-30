@@ -352,6 +352,10 @@ func (s *EventStateMachine) RecoverFromSnapshot(r io.Reader, stopc <-chan struct
 	// If recovery fails after clearing the database, catalog reads must still
 	// fail until a complete snapshot has been restored.
 	s.recoveryPending = true
+	events := storage.EventCacheFor(s.db)
+	if events != nil {
+		events.SetRestoring(true)
+	}
 
 	if err := s.clearDB(stopc); err != nil {
 		return err
@@ -426,6 +430,9 @@ func (s *EventStateMachine) RecoverFromSnapshot(r io.Reader, stopc <-chan struct
 	s.lastPersistedID = lastID
 	s.repo.ObserveID(lastID)
 	s.recoveryPending = false
+	if events != nil {
+		events.SetRestoring(false)
+	}
 
 	return nil
 }
