@@ -23,12 +23,13 @@ import (
 // or an atomic local batch in standalone mode. A manifest is committed before
 // the first send, so an early ACK cannot erase another replica's interest.
 type DeliveryLedger struct {
-	db         storage.DB
-	recipients func(string) (uint64, []string, bool)
-	propose    func([]byte) (statemachine.Result, error)
-	backend    DeleteBackend
-	mu         sync.Mutex // serializes standalone prepare/ACK/explicit delete
-	OnDelete   func([][]byte)
+	db             storage.DB
+	recipients     func(string) (uint64, []string, bool)
+	propose        func([]byte) (statemachine.Result, error)
+	backend        DeleteBackend
+	mu             sync.Mutex // serializes standalone prepare/ACK/explicit delete
+	OnDelete       func([][]byte)
+	OnRetryExpired func(...[]byte)
 	// Installed before Run; allows a bounded preparation job to cancel its
 	// Raft wait without changing the asynchronous ACK retry path.
 	ProposeContext       func(context.Context, []byte) (statemachine.Result, error)
@@ -1060,5 +1061,12 @@ func (l *DeliveryLedger) expireRetryPage(attempts []*deliverypb.DeliveryAttemptT
 		delete(l.retry.expiring, id)
 	}
 	l.retry.mu.Unlock()
+	if err == nil && l.OnRetryExpired != nil {
+		keys := make([][]byte, 0, len(expiring))
+		for _, target := range expiring {
+			keys = append(keys, target.Key)
+		}
+		l.OnRetryExpired(keys...)
+	}
 	return err
 }

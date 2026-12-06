@@ -256,6 +256,95 @@ type Hub struct {
 	wakeCh   chan struct{}
 	// OnNack immediately clears the dispatcher's local in-flight entry.
 	OnNack func([]byte)
+
+	repairMu sync.Mutex
+	repairs  map[uint64]map[int]repairRange // only topics with an active standalone discovery watch
+}
+
+func (h *Hub) watchRepair(hash uint64) {
+	h.repairMu.Lock()
+	defer h.repairMu.Unlock()
+	if h.repairs == nil {
+		h.repairs = make(map[uint64]map[int]repairRange)
+	}
+	h.repairs[hash] = make(map[int]repairRange)
+}
+
+func (h *Hub) unwatchRepair(hash uint64) {
+	h.repairMu.Lock()
+	delete(h.repairs, hash)
+	h.repairMu.Unlock()
+}
+
+// NotifyRepair coalesces committed writes and released deliveries by topic
+// and shard. A range taken by a scanner is independent of later notifications.
+func (h *Hub) NotifyRepair(keys ...[]byte) {
+	h.repairMu.Lock()
+	var marked bool
+	var now time.Time
+	for _, key := range keys {
+		if len(key) != utils.EventKeySize {
+			continue
+		}
+		ranges := h.repairs[binary.BigEndian.Uint64(key[:8])]
+		slot := utils.EventShardSlot(key)
+		if ranges == nil || slot == 0 {
+			continue
+		}
+		pending, exists := ranges[slot]
+		if !exists {
+			if now.IsZero() {
+				now = time.Now()
+			}
+			pending = repairRange{first: [utils.EventKeySize]byte(key), last: [utils.EventKeySize]byte(key), queued: now}
+		} else {
+			if bytes.Compare(key, pending.first[:]) < 0 {
+				pending.first = [utils.EventKeySize]byte(key)
+			}
+			if bytes.Compare(key, pending.last[:]) > 0 {
+				pending.last = [utils.EventKeySize]byte(key)
+			}
+		}
+		ranges[slot] = pending
+		marked = true
+	}
+	h.repairMu.Unlock()
+	if marked {
+		select {
+		case h.wakeCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (h *Hub) hasRepair(hash uint64, slots shardSlotRanges) bool {
+	h.repairMu.Lock()
+	defer h.repairMu.Unlock()
+	for slot := range h.repairs[hash] {
+		if slots == nil || slots.next(slot) == slot {
+			return true
+		}
+	}
+	return false
+}
+
+// Take the oldest range that was queued before the current sweep (if any).
+func (h *Hub) takeRepair(hash uint64, slots shardSlotRanges, before time.Time) (repairRange, int) {
+	h.repairMu.Lock()
+	defer h.repairMu.Unlock()
+	ranges := h.repairs[hash]
+	var oldest repairRange
+	var chosen int
+	for slot, pending := range ranges {
+		if slots.next(slot) != slot || (!before.IsZero() && pending.queued.After(before)) {
+			continue
+		}
+		if chosen == 0 || pending.queued.Before(oldest.queued) || (pending.queued.Equal(oldest.queued) && slot < chosen) {
+			oldest, chosen = pending, slot
+		}
+	}
+	delete(ranges, chosen)
+	return oldest, chosen
 }
 
 // WithConsumerRegistry serializes local registration proposals and stale-ID
@@ -1461,17 +1550,25 @@ func (h *Hub) CanSend(consumerID string, msg *pb.QueueMessage) bool {
 // hold a rebalance forever, and old buffered sends are rejected by CanSend.
 func (h *Hub) ExpireInFlight(now time.Time) {
 	h.inFlightMu.Lock()
-	defer h.inFlightMu.Unlock()
+	var expired [][]byte
 	for id, keys := range h.inFlightByConsumer {
 		kept := keys[:0]
 		for _, key := range keys {
-			if record, exists := h.deliveryRecords[id][string(key)]; exists && now.Before(record.expires) {
+			record, exists := h.deliveryRecords[id][string(key)]
+			if exists && now.Before(record.expires) {
 				kept = append(kept, key)
 			} else {
 				h.removeDeliveryRecordLocked(id, string(key))
+				if exists {
+					expired = append(expired, key)
+				}
 			}
 		}
 		h.inFlightByConsumer[id] = kept
+	}
+	h.inFlightMu.Unlock()
+	if len(expired) != 0 {
+		h.NotifyRepair(expired...)
 	}
 }
 

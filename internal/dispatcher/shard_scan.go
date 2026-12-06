@@ -136,6 +136,11 @@ func splitScanBudget(total, index, workers int) int {
 
 const noDueBucket = ^uint64(0)
 
+type repairRange struct {
+	first, last [utils.EventKeySize]byte
+	queued      time.Time
+}
+
 type shardDueState struct {
 	cursor    scanCursor
 	forward   scanCursor // standalone only, retains its position at the end of a scan
@@ -154,9 +159,12 @@ type shardedDueScan struct {
 	layoutRev          uint64
 	idleUntil          uint64
 	idleRev            uint64
-	repairAt           time.Time // standalone only
-	repairNext         int
-	repairAfterForward bool
+	repairAt           time.Time // earliest start of the next standalone sweep
+	repairSweepStarted time.Time
+	repairNext         int // zero when no sweep is in progress
+	repairTarget       scanCursor
+	repairTargetSlot   int
+	forwardFirst       bool                           // rotate when there is only one available candidate slot
 	watch              *storage.TopicRevision         // synchronous scan only
 	revisions          *storage.TopicRevisionSnapshot // synchronous scan only
 }
@@ -167,7 +175,7 @@ func (scan *shardedDueScan) idle(last, revision uint64, shards *storage.TopicRev
 	if scan == nil || scan.idleUntil <= last {
 		return false
 	}
-	if !scan.repairAt.IsZero() && !time.Now().Before(scan.repairAt) {
+	if scan.repairNext != 0 || scan.repairTargetSlot != 0 || (!scan.repairAt.IsZero() && !time.Now().Before(scan.repairAt)) {
 		return false
 	}
 	if scan.idleRev == revision {

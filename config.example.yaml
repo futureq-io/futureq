@@ -106,7 +106,8 @@ delivery:
   consumerQueueSize: 1024 # 1..65536 messages per consumer sender queue
   timeBucket: 1ms
   dispatchPollInterval: 5ms
-  repairScanInterval: 5ms # Minimum time between standalone repair turns per shard-scan lane
+  repairScanInterval: 5ms # Minimum time between the starts of standalone repair sweeps
+  repairScanWorkBudget: 1ms # Standalone repair work per shard-scan lane and discovery pass
   preloadLookahead: 0s # future caching is opt-in; try 100ms after workload evaluation
   preloadMaxMessages: 512 # message limit for future preload and the event cache; 0 disables both
   inFlightTimeout: 5s

@@ -169,6 +169,7 @@ func startRun(cmd *cobra.Command, _ []string) {
 	logger.Info("delivery heap selected", zap.String("heapType", string(disp.HeapType)))
 	disp.TimeBucket = cfg.Delivery.TimeBucket
 	disp.RepairScanInterval = cfg.Delivery.RepairScanInterval
+	disp.RepairScanWorkBudget = cfg.Delivery.RepairScanWorkBudget
 	disp.DiscoveryWorkers = cfg.Delivery.DiscoveryWorkers
 	disp.ShardWorkers = cfg.Delivery.ShardWorkers
 	if cpus := runtime.GOMAXPROCS(0); disp.ShardWorkers > cpus/disp.DiscoveryWorkers {
@@ -196,8 +197,6 @@ func startRun(cmd *cobra.Command, _ []string) {
 		disp.RemoveInFlight(key)
 		hub.RemoveDeletedBatch([][]byte{key})
 	}
-	hub.OnNack = disp.RemoveInFlight
-
 	// ── Prometheus metrics server ──────────────────────────────────────────────
 	// Start before Raft so the liveness/readiness probes have something to hit
 	// while the Raft cluster is still forming.
@@ -213,6 +212,7 @@ func startRun(cmd *cobra.Command, _ []string) {
 	// is committed. We wire it to the dispatcher so in-flight entries are
 	// removed immediately without waiting for the next scan pass.
 	if cfg.Cluster.Enabled {
+		hub.OnNack = disp.RemoveInFlight
 		if err := a.StartRaft(joining, func(keys [][]byte) {
 			ledger.RemoveRetryTransports(keys)
 			ledger.OnDelete(keys)
@@ -241,6 +241,11 @@ func startRun(cmd *cobra.Command, _ []string) {
 		}()
 	} else {
 		hub.EnableStandaloneShardScans()
+		hub.OnNack = func(key []byte) {
+			disp.RemoveInFlight(key)
+			hub.NotifyRepair(key)
+		}
+		ledger.OnRetryExpired = hub.NotifyRepair
 	}
 
 	a.RegisterComponentWithShutdown()

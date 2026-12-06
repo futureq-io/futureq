@@ -70,6 +70,7 @@ type topicPreload struct {
 	heapShift        uint         // 0/1: typed binary; 2/3: typed 4-ary/8-ary
 	readyCount       int          // scheduler-owned due credits; future entries are charged separately
 	repairGeneration uint64       // fences cursor resets against older scan results
+	repairWatch      bool         // standalone notification inbox is registered for this topic
 	valid            *atomic.Bool // optional generation fence, set by the production owner
 	epoch            uint64
 	assignmentEpoch  uint64

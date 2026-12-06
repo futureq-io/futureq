@@ -222,6 +222,7 @@ type Delivery struct {
 	TimeBucket                 time.Duration `mapstructure:"timeBucket" yaml:"timeBucket"`
 	DispatchPollInterval       time.Duration `mapstructure:"dispatchPollInterval" yaml:"dispatchPollInterval"`
 	RepairScanInterval         time.Duration `mapstructure:"repairScanInterval" yaml:"repairScanInterval"`
+	RepairScanWorkBudget       time.Duration `mapstructure:"repairScanWorkBudget" yaml:"repairScanWorkBudget"`
 	PreloadLookahead           time.Duration `mapstructure:"preloadLookahead" yaml:"preloadLookahead"`
 	PreloadMaxMessages         int           `mapstructure:"preloadMaxMessages" yaml:"preloadMaxMessages"`
 	InFlightTimeout            time.Duration `mapstructure:"inFlightTimeout" yaml:"inFlightTimeout"`
@@ -550,6 +551,9 @@ func (c *Config) validatePublishAndDelivery() error {
 	}
 	if d.RepairScanInterval <= 0 {
 		return fmt.Errorf("delivery.repairScanInterval must be positive")
+	}
+	if d.RepairScanWorkBudget <= 0 || d.RepairScanWorkBudget > 50*time.Millisecond {
+		return fmt.Errorf("delivery.repairScanWorkBudget must be in (0,50ms]")
 	}
 	if d.DeleteWorkers < 1 || d.DeleteWorkers > 256 {
 		return fmt.Errorf("delivery.deleteWorkers must be 1..256")

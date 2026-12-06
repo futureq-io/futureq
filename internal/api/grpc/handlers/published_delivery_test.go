@@ -219,6 +219,11 @@ func TestStandalonePublishUsesOneSyncCommitAndFailsAtomically(t *testing.T) {
 	require.NoError(t, createTestInterest(context.Background(), "orders", "workers"))
 	wrapped := &publishCommitDB{DB: app.A.DB}
 	app.A.DB = wrapped
+	var notified [][]byte
+	producer.OnPublished = func(keys ...[]byte) {
+		notified = append(notified, keys...)
+		require.Equal(t, publishedKeys(t, wrapped), notified, "repair sees only committed keys")
+	}
 	batch := &pb.PublishBatch{Messages: []*pb.PublishMessage{{Topic: "orders"}}}
 	_, err := producer.processBatch(context.Background(), batch)
 	require.NoError(t, err)
@@ -227,6 +232,7 @@ func TestStandalonePublishUsesOneSyncCommitAndFailsAtomically(t *testing.T) {
 	_, err = producer.processBatch(context.Background(), batch)
 	require.ErrorIs(t, err, errBatchSave)
 	require.Len(t, publishedKeys(t, wrapped), 1, "a failed commit cannot publish another payload")
+	require.Len(t, notified, 1, "a failed commit cannot wake repair")
 }
 
 func TestStandalonePublishUsesConfiguredVirtualShardsWithOneScanWorker(t *testing.T) {

@@ -56,6 +56,7 @@ var defaultConfig = Config{
 		TimeBucket:                 time.Millisecond,
 		DispatchPollInterval:       5 * time.Millisecond,
 		RepairScanInterval:         5 * time.Millisecond,
+		RepairScanWorkBudget:       time.Millisecond,
 		PreloadLookahead:           0,
 		PreloadMaxMessages:         512,
 		InFlightTimeout:            5 * time.Second,

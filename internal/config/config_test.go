@@ -214,6 +214,28 @@ func (s *ConfigSuite) TestRepairScanIntervalConfiguration() {
 	}
 }
 
+func (s *ConfigSuite) TestRepairScanWorkBudgetConfiguration() {
+	cfg, err := Load("")
+	s.Require().NoError(err)
+	s.Equal(time.Millisecond, cfg.Delivery.RepairScanWorkBudget)
+
+	path := s.writeConfig("delivery:\n  repairScanWorkBudget: 2ms\n")
+	cfg, err = Load(path)
+	s.Require().NoError(err)
+	s.Equal(2*time.Millisecond, cfg.Delivery.RepairScanWorkBudget)
+
+	s.T().Setenv("FUTUREQ_DELIVERY_REPAIRSCANWORKBUDGET", "3ms")
+	cfg, err = Load(path)
+	s.Require().NoError(err)
+	s.Equal(3*time.Millisecond, cfg.Delivery.RepairScanWorkBudget)
+
+	for _, value := range []string{"0s", "51ms"} {
+		s.T().Setenv("FUTUREQ_DELIVERY_REPAIRSCANWORKBUDGET", value)
+		_, err = Load(path)
+		s.Require().ErrorContains(err, "delivery.repairScanWorkBudget must be in (0,50ms]")
+	}
+}
+
 func (s *ConfigSuite) TestInvalidEnvironmentValueFails() {
 	s.T().Setenv("FUTUREQ_CLUSTER_NODEID", "not-a-number")
 	_, err := Load("")

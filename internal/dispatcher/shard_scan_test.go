@@ -337,16 +337,197 @@ func (s *ShardScanSuite) TestStandaloneRepairWaitsForConfiguredInterval() {
 	s.Require().Equal(late, chunk.items[0].Key)
 	s.Require().Equal(chunk.started.Add(d.RepairScanInterval), cursor.shards.repairAt)
 
-	// Forward discovery uses the next turn's full budget. Repair still waits
-	// for the next interval, even though an older candidate is available.
+	// Forward discovery uses this pass's only slot. The sweep remains active
+	// and can repair without waiting for another interval.
 	last := putShardBudgetPayload(&s.Suite, d, topic, 1, 4, 32, now.Add(-time.Second))
 	cursor.shards.repairAt = now
 	chunk, cursor = scanner.collectTopic(topic, now.UnixMilli(), cursor)
 	s.Require().Len(chunk.items, 1)
 	s.Require().Equal(last, chunk.items[0].Key)
 	s.Require().Equal(chunk.started.Add(d.RepairScanInterval), cursor.shards.repairAt)
+	chunk, cursor = scanner.collectTopic(topic, now.UnixMilli(), cursor)
+	s.Require().Len(chunk.items, 1)
 	chunk, _ = scanner.collectTopic(topic, now.UnixMilli(), cursor)
 	s.Require().Empty(chunk.items)
+}
+
+func (s *ShardScanSuite) TestStandaloneRepairSweepVisitsSixteenShardsWithoutAnotherInterval() {
+	d, _ := newPipelineTest(&s.Suite)
+	d.hub.EnableStandaloneShardScans()
+	const topic = "orders"
+	d.hub.Register("local", topic, "workers", make(chan *pb.QueueMessage, 16))
+	d.RepairScanInterval, d.RepairScanWorkBudget, d.Limits.WorkTime = time.Hour, time.Second, time.Second
+	now := time.Now()
+	for slot := 16; slot < 32; slot++ {
+		putShardBudgetPayload(&s.Suite, d, topic, slot, slot, 32, now.Add(-time.Second))
+	}
+	scanner := d.newDiscoveryScanner()
+	chunk, cursor := scanner.collectTopic(topic, now.UnixMilli(), nil)
+	s.Require().Len(chunk.items, 16)
+	var late [][]byte
+	for slot := 16; slot < 32; slot++ {
+		late = append(late, putShardBudgetPayload(&s.Suite, d, topic, slot, slot+16, 32, now.Add(-2*time.Second)))
+	}
+	scanner.skipKeys = func(key [utils.EventKeySize]byte) bool {
+		return binary.BigEndian.Uint64(key[utils.EventKeySize-8:]) < 32
+	}
+	scanner.limits.Examined = 2 // one late key and one previously discovered key
+	cursor.shards.repairAt = now
+	var repaired [][]byte
+	for range 16 {
+		chunk, cursor = scanner.collectTopic(topic, now.UnixMilli(), cursor)
+		for _, item := range chunk.items {
+			repaired = append(repaired, item.Key)
+		}
+	}
+	s.Require().Equal(late, repaired)
+	s.Require().Zero(cursor.shards.repairNext)
+	s.Require().True(time.Now().Before(cursor.shards.repairAt))
+}
+
+func (s *ShardScanSuite) TestStandaloneRepairNotificationsWakeIdleDiscovery() {
+	for _, reason := range []string{"publish", "timeout"} {
+		s.Run(reason, func() {
+			d, _ := newPipelineTest(&s.Suite)
+			d.hub.EnableStandaloneShardScans()
+			d.interval, d.RepairScanInterval = time.Hour, time.Hour
+			const topic = "orders"
+			messages := make(chan *pb.QueueMessage, 4)
+			d.hub.Register("local", topic, "workers", messages)
+			now := time.Now()
+			first := putShardBudgetPayload(&s.Suite, d, topic, 1, 1, 32, now.Add(-time.Second))
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() { defer close(done); d.Run(ctx) }()
+			s.T().Cleanup(func() { cancel(); <-done })
+			receive := func(want []byte) {
+				select {
+				case message := <-messages:
+					s.Require().Equal(want, message.DeliveryTag)
+				case <-time.After(2 * time.Second):
+					s.T().Fatal("delivery did not wake before the periodic scan")
+				}
+			}
+			receive(first)
+			if reason == "timeout" {
+				d.hub.ExpireInFlight(now.Add(time.Hour))
+				receive(first)
+			} else {
+				late := putShardBudgetPayload(&s.Suite, d, topic, 1, 2, 32, now.Add(-2*time.Second))
+				d.hub.NotifyRepair(late)
+				receive(late)
+			}
+		})
+	}
+}
+
+func (s *ShardScanSuite) TestStandaloneRepairLeavesForwardKeyBudget() {
+	d, _ := newPipelineTest(&s.Suite)
+	d.hub.EnableStandaloneShardScans()
+	const topic = "orders"
+	d.hub.Register("local", topic, "workers", make(chan *pb.QueueMessage, 4))
+	d.Limits.Examined, d.Limits.Candidates = 1, 2
+	scanner := d.newDiscoveryScanner()
+	now := time.Now()
+	first := putShardBudgetPayload(&s.Suite, d, topic, 1, 1, 32, now.Add(-time.Second))
+	chunk, cursor := scanner.collectTopic(topic, now.UnixMilli(), nil)
+	s.Require().Len(chunk.items, 1)
+	s.Require().Equal(first, chunk.items[0].Key)
+
+	late := putShardBudgetPayload(&s.Suite, d, topic, 1, 2, 32, now.Add(-2*time.Second))
+	next := putShardBudgetPayload(&s.Suite, d, topic, 1, 3, 32, now.Add(-time.Millisecond))
+	cursor.shards.repairAt = now
+	chunk, _ = scanner.collectTopic(topic, now.UnixMilli(), cursor)
+	s.Require().Len(chunk.items, 2)
+	s.Require().Equal(late, chunk.items[0].Key)
+	s.Require().Equal(next, chunk.items[1].Key)
+}
+
+func (s *ShardScanSuite) TestStandaloneRepairPreservesNotificationDuringSnapshot() {
+	d, _ := newPipelineTest(&s.Suite)
+	d.hub.EnableStandaloneShardScans()
+	d.RepairScanInterval = time.Hour
+	const topic = "orders"
+	hash := utils.TopicHash(topic)
+	d.hub.Register("local", topic, "workers", make(chan *pb.QueueMessage, 4))
+	d.hub.watchRepair(hash)
+	view := d.hub.InterestView(topic)
+	owner := &topicPreload{epoch: view.Epoch, assignmentEpoch: view.assignmentEpoch, repairWatch: true}
+	owner.planShardScans(view, 2, 2)
+	now := time.Now()
+	for i := range owner.shardScans {
+		lane := &owner.shardScans[i]
+		putShardBudgetPayload(&s.Suite, d, topic, i+2, i+1, 32, now.Add(-time.Second))
+		scanner := d.newDiscoveryScanner()
+		scanner.shards = &lane.rangeKeys
+		_, cursor := scanner.collectTopic(topic, now.UnixMilli(), nil)
+		lane.cursor = *cursor
+		s.T().Cleanup(cursor.close)
+	}
+	late := putShardBudgetPayload(&s.Suite, d, topic, 2, 3, 32, now.Add(-2*time.Second))
+	d.hub.NotifyRepair(late)
+	base := discoveryJob{topic: topic, owner: owner, dueSlots: 4}
+	jobs := d.shardDiscoveryJobs(base, now)
+	s.Require().Len(jobs, 2)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	release := make(chan struct{})
+	blocked := &parallelScanDB{
+		DB: d.db, ctx: ctx, started: make(chan parallelScanStart, 16),
+		release: map[uint64]chan struct{}{hash: release},
+	}
+	d.db = blocked
+	results := make(chan discoveryResult, len(jobs))
+	done := make(chan struct{})
+	go func() { defer close(done); d.runDiscoveryPass(ctx, jobs, results) }()
+	s.T().Cleanup(func() { cancel(); <-done })
+	select {
+	case <-blocked.started:
+	case <-time.After(2 * time.Second):
+		s.T().Fatal("discovery did not open its snapshot")
+	}
+	during := putShardBudgetPayload(&s.Suite, d, topic, 2, 4, 32, now.Add(-3*time.Second))
+	d.hub.NotifyRepair(during)
+	close(release)
+	var repaired [][]byte
+	for range jobs {
+		select {
+		case result := <-results:
+			for _, item := range result.chunk.items {
+				repaired = append(repaired, item.Key)
+			}
+		case <-time.After(2 * time.Second):
+			s.T().Fatal("discovery did not finish")
+		}
+	}
+	s.Require().Equal([][]byte{late}, repaired)
+	pending, slot := d.hub.takeRepair(hash, owner.shardScans[0].rangeKeys.slots, time.Time{})
+	s.Require().Equal(2, slot)
+	s.Require().Equal(during, pending.first[:])
+}
+
+func (s *ShardScanSuite) TestStandaloneRepairCoalescesPendingRangesInOrder() {
+	d, _ := newPipelineTest(&s.Suite)
+	hash := utils.TopicHash("orders")
+	d.hub.watchRepair(hash)
+	slots := shardSlotRanges{{first: 2, end: 4}}
+	first := utils.ShardStorageBucket(3, 1).EventKey(hash, 1)
+	last := utils.ShardStorageBucket(3, 1).EventKey(hash, 3)
+	other := utils.ShardStorageBucket(2, 1).EventKey(hash, 2)
+	d.hub.NotifyRepair(last)
+	d.hub.NotifyRepair(other, first)
+	work, slot := d.hub.takeRepair(hash, slots, time.Time{})
+	s.Require().Equal(3, slot)
+	s.Require().Equal(first, work.first[:])
+	s.Require().Equal(last, work.last[:])
+
+	// A notification for an active range gets a new place in line.
+	d.hub.NotifyRepair(last)
+	_, slot = d.hub.takeRepair(hash, slots, time.Time{})
+	s.Require().Equal(2, slot)
+	work, slot = d.hub.takeRepair(hash, slots, time.Time{})
+	s.Require().Equal(3, slot)
+	s.Require().Equal(last, work.first[:])
 }
 
 func (s *ShardScanSuite) TestShardScansFindDueAndFutureKeysInBothRanges() {

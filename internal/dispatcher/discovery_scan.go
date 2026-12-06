@@ -24,6 +24,7 @@ type discoveryScanner struct {
 	logger                *zap.Logger
 	timeBucket            time.Duration
 	repairScanInterval    time.Duration
+	repairScanWorkBudget  time.Duration
 	limits                ScanLimits
 	lookahead             time.Duration
 	maintenanceRecipients func(string) (uint64, []string, bool)
@@ -35,6 +36,10 @@ type discoveryScanner struct {
 	revision               uint64
 	shardRevisions         *storage.TopicRevisionSnapshot
 	payload                scanPayloadAdmission
+	repairPayload          scanPayloadAdmission
+	repairRange            repairRange
+	repairSlot             int
+	repairContinues        bool
 	tracksRevision         bool
 	snapshotRevision       uint64
 	sharedSnapshot         bool
@@ -89,6 +94,7 @@ type dueScanWork struct {
 	examined, bytes int
 	commandSize     raft.DeliveryPrepareSizer
 	payloadDeferred bool
+	failed          bool
 }
 
 func (s *discoveryScanner) dueScanFull(chunk *deliveryChunk, work *dueScanWork) bool {
@@ -120,6 +126,7 @@ func (s *discoveryScanner) collectDueRange(topic string, view InterestView, curs
 	iter, err := s.discoverySource().NewIter(&storage.IterOptions{LowerBound: lower, UpperBound: upper})
 	if err != nil {
 		s.logger.Error("delivery iterator failed", zap.Error(err))
+		work.failed = true
 		return false
 	}
 	defer iter.Close() //nolint:errcheck
@@ -132,6 +139,7 @@ func (s *discoveryScanner) collectDueRange(topic string, view InterestView, curs
 			}
 			if err := iter.Error(); err != nil {
 				s.logger.Error("delivery scan failed", zap.Error(err))
+				work.failed = true
 				return false
 			}
 			cursor.after = nil
@@ -235,6 +243,7 @@ func (s *discoveryScanner) collectDueRange(topic string, view InterestView, curs
 	}
 	if err := iter.Error(); err != nil {
 		s.logger.Error("delivery scan failed", zap.Error(err))
+		work.failed = true
 		cursor.after, cursor.upper = nil, nil
 		if forward {
 			cursor.after = startAfter
@@ -489,7 +498,7 @@ func (s *discoveryScanner) collectShardedDue(topic string, hash, last uint64, vi
 	} else if scan.shards == nil {
 		scan.shards = dueShardOrder(s.shards)
 	}
-	if tracked && scan.idle(last, revision, shards) {
+	if s.repairSlot == 0 && tracked && scan.idle(last, revision, shards) {
 		return
 	}
 	if view.standaloneShardScans {
@@ -560,38 +569,44 @@ func (s *discoveryScanner) collectShardedDue(topic string, hash, last uint64, vi
 	}
 }
 
-// Standalone discovery advances a cursor through each shard's due keys. One
-// shard per lane periodically revisits keys behind its cursor. The repair
-// cursor keeps a fixed endpoint until it finishes that range.
+// A periodic repair sweep visits every shard in the lane. Each pass
+// advances the sweep as far as the dedicated repair budget allows.
 func (s *discoveryScanner) collectStandaloneDue(topic string, hash, last uint64, view InterestView, scan *shardedDueScan, revision uint64, shards *storage.TopicRevisionSnapshot, tracked bool, chunk *deliveryChunk, work *dueScanWork) {
 	first := scan.shards.next(0)
 	if first < 0 {
 		return
 	}
-	repairSlot := -1
-	var repairEnd []byte
 	if scan.repairAt.IsZero() {
 		scan.repairAt = work.started.Add(s.repairScanInterval)
-	} else if !work.started.Before(scan.repairAt) && !s.dueScanFull(chunk, work) {
-		// Advance the deadline even when forward discovery uses the whole
-		// budget. In that case the same repair shard keeps its next turn.
+	} else if scan.repairNext == 0 && !work.started.Before(scan.repairAt) {
+		scan.repairNext = first
+		scan.repairSweepStarted = work.started
 		scan.repairAt = work.started.Add(s.repairScanInterval)
-		repairSlot = scan.shards.next(scan.repairNext)
-		if repairSlot < 0 {
-			repairSlot = first
+	}
+	if s.repairSlot != 0 {
+		upper := scan.state[s.repairSlot].forward.after
+		if bytes.Compare(s.repairRange.last[:], upper) < 0 {
+			upper = append(bytes.Clone(s.repairRange.last[:]), 0)
 		}
-		// Use the forward position at entry so the two scans cover disjoint
-		// ranges even when forward discovery runs first.
-		repairEnd = scan.state[repairSlot].forward.after
-		if !scan.repairAfterForward {
-			s.collectStandaloneRepair(topic, hash, last, view, scan, repairSlot, repairEnd, chunk, work)
-			repairSlot = -1
+		if bytes.Compare(s.repairRange.first[:], upper) < 0 {
+			scan.repairTarget = scanCursor{after: bytes.Clone(s.repairRange.first[:]), upper: upper}
+			scan.repairTargetSlot = s.repairSlot
 		}
-		// Either scan can exhaust the budget. The other gets first use of
-		// the budget the next time repair is due.
-		scan.repairAfterForward = !scan.repairAfterForward
 	}
 
+	if scan.forwardFirst {
+		// With a single candidate slot, one pass may serve only one path.
+		scan.forwardFirst = false
+		s.collectStandaloneForward(topic, hash, last, view, scan, revision, shards, tracked, chunk, work, first)
+		s.collectStandaloneRepair(topic, hash, last, view, scan, chunk, work)
+		return
+	}
+	s.collectStandaloneRepair(topic, hash, last, view, scan, chunk, work)
+	scan.forwardFirst = s.limits.Candidates == 1 && len(chunk.items) == 1
+	s.collectStandaloneForward(topic, hash, last, view, scan, revision, shards, tracked, chunk, work, first)
+}
+
+func (s *discoveryScanner) collectStandaloneForward(topic string, hash, last uint64, view InterestView, scan *shardedDueScan, revision uint64, shards *storage.TopicRevisionSnapshot, tracked bool, chunk *deliveryChunk, work *dueScanWork, first int) {
 	start := scan.shards.next(scan.next)
 	if start < 0 {
 		start = first
@@ -633,22 +648,67 @@ func (s *discoveryScanner) collectStandaloneDue(topic string, hash, last uint64,
 	if tracked {
 		scan.idleRev, scan.idleUntil = revision, idleUntil
 	}
-	if repairSlot >= 0 && !s.dueScanFull(chunk, work) {
-		s.collectStandaloneRepair(topic, hash, last, view, scan, repairSlot, repairEnd, chunk, work)
-	}
 }
 
-func (s *discoveryScanner) collectStandaloneRepair(topic string, hash, last uint64, view InterestView, scan *shardedDueScan, slot int, end []byte, chunk *deliveryChunk, work *dueScanWork) {
-	if len(end) > 0 {
-		state := scan.state[slot]
-		lower, dueEnd, _ := dueShardBounds(hash, last, slot)
-		if len(state.cursor.upper) == 0 {
-			state.cursor.upper = end
-		}
-		s.collectDueRange(topic, view, &state.cursor, lower, dueEnd, chunk, work, false)
-		scan.state[slot] = state
+func (s *discoveryScanner) collectStandaloneRepair(topic string, hash, last uint64, view InterestView, scan *shardedDueScan, chunk *deliveryChunk, forwardWork *dueScanWork) {
+	available := s.limits.Candidates - len(chunk.items)
+	if available <= 0 || (scan.repairNext == 0 && scan.repairTargetSlot == 0) {
+		return
 	}
-	scan.repairNext = slot + 1
+	work := dueScanWork{started: time.Now(), commandSize: forwardWork.commandSize}
+	defer func() {
+		forwardWork.commandSize = work.commandSize
+		forwardWork.started = forwardWork.started.Add(time.Since(work.started))
+	}()
+	repair := *s
+	repair.limits.WorkTime = s.repairScanWorkBudget
+	repair.limits.Candidates = len(chunk.items) + min(available, max(1, s.limits.Candidates/2))
+	repair.payload = s.repairPayload
+	repair.skipKeys = func(key [utils.EventKeySize]byte) bool {
+		_, collected := chunk.payloads[string(key[:])]
+		return collected || (s.skipKeys != nil && s.skipKeys(key))
+	}
+	if slot := scan.repairTargetSlot; slot != 0 && !repair.dueScanFull(chunk, &work) {
+		lower, dueEnd, _ := dueShardBounds(hash, last, slot)
+		before := scan.repairTarget
+		repair.collectDueRange(topic, view, &scan.repairTarget, lower, dueEnd, chunk, &work, false)
+		if work.failed {
+			scan.repairTarget = before
+			return
+		}
+		if scan.repairTarget.upper == nil {
+			scan.repairTargetSlot = 0
+		}
+	}
+
+	for scan.repairNext != 0 && !repair.dueScanFull(chunk, &work) {
+		slot := scan.repairNext
+		state := scan.state[slot]
+		if len(state.forward.after) != 0 {
+			lower, dueEnd, _ := dueShardBounds(hash, last, slot)
+			before := state.cursor
+			if state.cursor.upper == nil {
+				state.cursor.upper = state.forward.after
+			}
+			examined := work.examined
+			repair.collectDueRange(topic, view, &state.cursor, lower, dueEnd, chunk, &work, false)
+			if work.failed {
+				state.cursor = before
+			}
+			if work.examined == examined {
+				work.examined++ // charge the seek, including an empty range
+			}
+			scan.state[slot] = state
+		}
+		scan.repairNext = max(0, scan.shards.next(slot+1))
+		if work.failed {
+			break
+		}
+	}
+	if scan.repairNext == 0 {
+		scan.repairSweepStarted = time.Time{}
+	}
+	s.repairContinues = !work.failed && work.examined != 0 && (scan.repairNext != 0 || scan.repairTargetSlot != 0)
 }
 
 // nextLiveShard finds the current slot's earliest future bucket or skips to

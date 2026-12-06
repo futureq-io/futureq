@@ -49,6 +49,7 @@ type ProducerHandler struct {
 	pb.UnimplementedFutureQProducerServer
 	logger         *zap.Logger
 	timeBucketSize time.Duration
+	OnPublished    func(...[]byte) // standalone, after a successful commit
 }
 
 // NewProducerHandler returns an initialised ProducerHandler.
@@ -407,9 +408,16 @@ func (ph *ProducerHandler) processStandaloneBatch(batch *pb.PublishBatch, nowMs 
 	defer func() { _ = b.Close() }()
 	events := app.A.Repositories.Events
 	shardCount := app.A.Config().Storage.VirtualShards
+	var keys [][]byte
+	if ph.OnPublished != nil {
+		keys = make([][]byte, 0, len(batch.Messages))
+	}
 
 	if err := ph.marshalMessages(batch, nowMs, func(data *storagepb.StoredMessage) error {
-		_, err := events.StoreWithBatch(b, events.NextID(), data, receipts[data.Topic], shardCount)
+		key, err := events.StoreWithBatch(b, events.NextID(), data, receipts[data.Topic], shardCount)
+		if keys != nil && err == nil {
+			keys = append(keys, key)
+		}
 		return err
 	}); err != nil {
 		return err
@@ -418,6 +426,9 @@ func (ph *ProducerHandler) processStandaloneBatch(batch *pb.PublishBatch, nowMs 
 	if err := b.Commit(storage.Sync); err != nil {
 		ph.logger.Error("failed to commit standalone batch", zap.Error(err))
 		return errBatchSave
+	}
+	if len(keys) != 0 {
+		ph.OnPublished(keys...)
 	}
 
 	return nil
