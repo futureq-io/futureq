@@ -1159,7 +1159,7 @@ func (d *Dispatcher) runPipeline(parent context.Context) {
 			if scanning[topic].remaining != 0 || len(scanning) >= discoveryWorkers || now.Before(retryAfter[topic]) {
 				continue
 			}
-			if now.Before(nextScan[topic]) && !(p.repairWatch && len(assigned[topic]) == 0 && d.hub.hasRepair(utils.TopicHash(topic), nil)) {
+			if now.Before(nextScan[topic]) && (!p.repairWatch || len(assigned[topic]) != 0 || !d.hub.hasRepair(utils.TopicHash(topic), nil)) {
 				continue
 			}
 			if topic == maintenanceTopic && (maintenance != nil || busy[topic] != nil) {
