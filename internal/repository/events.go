@@ -66,6 +66,17 @@ func SplitStoredEvent(value []byte) (message, receipt []byte, err error) {
 	return body[n:], receipt, nil
 }
 
+// CurrentEventReceipt reads an override from the same view as the stored event
+// and falls back to the receipt embedded on publication.
+func CurrentEventReceipt(db storage.Getter, key, value []byte) ([]byte, error) {
+	receipt, err := storage.ReadEventReceipt(db, key)
+	if err != nil || receipt != nil {
+		return receipt, err
+	}
+	_, receipt, err = SplitStoredEvent(value)
+	return receipt, err
+}
+
 // EventRepository builds event keys and stores events.
 //
 // NextID reserves IDs locally for standalone writes and Raft proposals. Raft
@@ -127,7 +138,7 @@ func (er *EventRepository) StoreWithBatch(b storage.Batch, id uint64, msg *stora
 	if err != nil {
 		return nil, err
 	}
-	if err := b.Set(key, value); err != nil {
+	if err := storage.SetPublishedEvent(b, key, value); err != nil {
 		return nil, err
 	}
 
@@ -156,7 +167,7 @@ func (er *EventRepository) StoreWithBatch(b storage.Batch, id uint64, msg *stora
 func (er *EventRepository) StoreRawWithBatch(b storage.Batch, id uint64, bucket utils.StorageBucket, topicHash uint64, indexes [][]byte, msg []byte) ([]byte, error) {
 	key := bucket.EventKey(topicHash, id)
 
-	if err := b.Set(key, msg); err != nil {
+	if err := storage.SetPublishedEvent(b, key, msg); err != nil {
 		return nil, err
 	}
 
@@ -191,5 +202,8 @@ func (er *EventRepository) PersistLastID(b storage.Batch, id uint64) error {
 }
 
 func (er *EventRepository) DeleteWithBatch(b storage.Batch, key []byte) error {
-	return b.Delete(key)
+	if err := b.Delete(key); err != nil {
+		return err
+	}
+	return b.Delete(storage.EventReceiptKey(key))
 }

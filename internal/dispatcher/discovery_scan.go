@@ -198,7 +198,7 @@ func (s *discoveryScanner) collectDueRange(topic string, view InterestView, curs
 			continue
 		}
 		payload.revision, payload.tracked = revision, tracked
-		if events != nil && payload.receipt != nil {
+		if events != nil {
 			payload.version = events.Observe(key, value, revision)
 		}
 		msg := payload.message
@@ -273,6 +273,7 @@ func (s *discoveryScanner) collectMaintenance(cursor *scanCursor) (deliveryChunk
 	}
 	defer iter.Close() //nolint:errcheck
 	examined, bytesRead := 0, 0
+	view := storage.IteratorGetter(s.db, iter)
 	var commandSize raft.DeliveryPrepareSizer
 	valid := iter.First()
 	for valid {
@@ -289,7 +290,7 @@ func (s *discoveryScanner) collectMaintenance(cursor *scanCursor) (deliveryChunk
 			valid = iter.Next()
 			continue
 		}
-		payload, receipt, err := repository.SplitStoredEvent(value)
+		receipt, err := repository.CurrentEventReceipt(view, key, value)
 		if err != nil || len(receipt) == 0 {
 			valid = iter.Next()
 			continue
@@ -318,6 +319,11 @@ func (s *discoveryScanner) collectMaintenance(cursor *scanCursor) (deliveryChunk
 			}
 		}
 
+		payload, _, err := repository.SplitStoredEvent(value)
+		if err != nil {
+			valid = iter.Next()
+			continue
+		}
 		var msg deliverypb.StoredMessageMetadata
 		err = proto.UnmarshalOptions{DiscardUnknown: true}.Unmarshal(payload, &msg)
 		if err != nil {
@@ -432,7 +438,7 @@ func (s *discoveryScanner) preloadTopic(topic string, p *topicPreload, view Inte
 			if err == nil {
 				msg := payload.message
 				payload.revision, payload.tracked = revision, tracked
-				if events != nil && payload.receipt != nil {
+				if events != nil {
 					payload.version = events.Observe(key, value, revision)
 				}
 				candidate.payload = payload

@@ -388,7 +388,7 @@ func (d *Dispatcher) deliverChunk(chunk deliveryChunk, states map[string]*raft.D
 		var readStarted time.Time
 		var version *storage.EventVersion
 		if events != nil {
-			var value []byte
+			var value storage.EventValue
 			var hit bool
 			started := time.Now()
 			value, version, hit, err = events.Load(d.db, item.Key)
@@ -397,7 +397,7 @@ func (d *Dispatcher) deliverChunk(chunk deliveryChunk, states map[string]*raft.D
 			}
 			if err == nil {
 				switch {
-				case version == payload.version && msg != nil:
+				case version == payload.version && msg != nil && value.Receipt == nil:
 					metrics.DeliveryPayloadCacheTotal.WithLabelValues("cache").Inc()
 				case msg != nil:
 					metrics.DeliveryPayloadCacheTotal.WithLabelValues("cache").Inc()
@@ -407,15 +407,24 @@ func (d *Dispatcher) deliverChunk(chunk deliveryChunk, states map[string]*raft.D
 					if !hit {
 						metrics.DeliveryPayloadReadsTotal.Inc()
 					}
-					payload, err = decodePayload(value, "delivery")
+					payload, err = decodePayload(value.Data, "delivery")
 					msg, current = payload.message, payload.receipt
+					if err == nil && value.Receipt != nil {
+						current, err = raft.UnmarshalDeliveryState(value.Receipt)
+					}
 				}
 			}
 		} else if msg != nil && usesReceipts {
 			metrics.DeliveryPayloadCacheTotal.WithLabelValues("cache").Inc()
 			revision, tracked := eventRevision(d.db)
-			if !d.PublishedReceipts || !tracked || !payload.tracked || revision != payload.revision {
-				readStarted = time.Now()
+			readStarted = time.Now()
+			if d.PublishedReceipts && tracked && payload.tracked && revision == payload.revision {
+				var override []byte
+				override, err = storage.ReadEventReceipt(d.db, item.Key)
+				if err == nil && override != nil {
+					current, err = raft.UnmarshalDeliveryState(override)
+				}
+			} else {
 				current, err = raft.ReadDeliveryState(d.db, item.Key)
 			}
 		} else {
@@ -514,7 +523,18 @@ func (d *Dispatcher) readPayload(key []byte, stage string) (cachedPayload, error
 		return cachedPayload{}, err
 	}
 	defer closer.Close() //nolint:errcheck
-	return decodePayload(value, stage)
+	payload, err := decodePayload(value, stage)
+	if err != nil {
+		return cachedPayload{}, err
+	}
+	override, err := storage.ReadEventReceipt(d.db, key)
+	if err != nil {
+		return cachedPayload{}, err
+	}
+	if override != nil {
+		payload.receipt, err = raft.UnmarshalDeliveryState(override)
+	}
+	return payload, err
 }
 
 // collectScheduledTopic alternates cached chunks with live due scans. Even a

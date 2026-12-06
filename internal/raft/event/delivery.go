@@ -129,6 +129,13 @@ func UnmarshalPrepareDeliveryBatchCmd(cmd []byte) ([]DeliveryPrepare, error) {
 }
 
 func ReadDeliveryState(db storage.DB, key []byte) (*DeliveryState, error) {
+	receipt, err := storage.ReadEventReceipt(db, key)
+	if err != nil {
+		return nil, err
+	}
+	if receipt != nil {
+		return UnmarshalDeliveryState(receipt)
+	}
 	data, closer, err := db.Get(key)
 	if errors.Is(err, storage.ErrNotFound) {
 		return nil, nil
@@ -137,12 +144,15 @@ func ReadDeliveryState(db storage.DB, key []byte) (*DeliveryState, error) {
 		return nil, err
 	}
 	defer closer.Close() //nolint:errcheck
-	return DeliveryStateFromEvent(data)
+	return DeliveryStateFromEvent(storage.EventValue{Data: data})
 }
 
 // DeliveryStateFromEvent decodes the receipt without copying the payload.
-func DeliveryStateFromEvent(data []byte) (*DeliveryState, error) {
-	_, receipt, err := repository.SplitStoredEvent(data)
+func DeliveryStateFromEvent(value storage.EventValue) (*DeliveryState, error) {
+	if value.Receipt != nil {
+		return UnmarshalDeliveryState(value.Receipt)
+	}
+	_, receipt, err := repository.SplitStoredEvent(value.Data)
 	if err != nil || len(receipt) == 0 {
 		return nil, err
 	}
@@ -167,6 +177,7 @@ type DeliveryBatch struct {
 	batch             storage.Batch
 	states            map[string]*DeliveryState
 	messages          map[string][]byte
+	overrides         map[string]struct{}
 	dirty             map[string]bool
 	archiveRefs       map[string]uint32
 	archiveEntries    map[string]bool
@@ -200,6 +211,12 @@ func (b *DeliveryBatch) Delete(key []byte) error {
 	}
 	if err := b.batch.Delete(key); err != nil {
 		return err
+	}
+	if _, updated := b.overrides[string(key)]; updated {
+		if err := b.batch.Delete(storage.EventReceiptKey(key)); err != nil {
+			return err
+		}
+		delete(b.overrides, string(key))
 	}
 	delete(b.messages, string(key))
 	b.states[string(key)] = nil
@@ -235,43 +252,80 @@ func (b *DeliveryBatch) acknowledgeRecipient(key []byte, state *DeliveryState, r
 }
 
 func (b *DeliveryBatch) load(key []byte) (*DeliveryState, error) {
-	if state, ok := b.states[string(key)]; ok {
+	id := string(key)
+	if state, ok := b.states[id]; ok {
 		return state, nil
 	}
-	var data []byte
+	var value storage.EventValue
+	var receiptLoaded bool
 	if events := storage.EventCacheFor(b.db); events != nil {
-		data = events.Lookup(key)
+		value, receiptLoaded = events.Lookup(key)
 	}
-	cached := data != nil
-	if !cached {
-		value, closer, err := b.db.Get(key)
+	keepMessage := value.Data != nil
+	if !receiptLoaded {
+		var err error
+		value.Receipt, err = storage.ReadEventReceipt(b.db, key)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if value.Receipt == nil && value.Data == nil {
+		data, closer, err := b.db.Get(key)
 		if errors.Is(err, storage.ErrNotFound) {
-			b.states[string(key)] = nil
+			b.states[id] = nil
 			return nil, nil
 		}
 		if err != nil {
 			return nil, err
 		}
 		defer closer.Close() //nolint:errcheck
-		data = value
+		value.Data = data
 	}
-	message, receipt, err := repository.SplitStoredEvent(data)
+	state, err := DeliveryStateFromEvent(value)
 	if err != nil {
 		return nil, err
 	}
-	var state *DeliveryState
-	if len(receipt) != 0 {
-		state, err = UnmarshalDeliveryState(receipt)
+	var message []byte
+	if keepMessage {
+		message, _, err = repository.SplitStoredEvent(value.Data)
 		if err != nil {
 			return nil, err
 		}
 	}
-	if !cached {
-		message = bytes.Clone(message)
+	if value.Receipt != nil {
+		b.noteReceiptOverride(id)
 	}
-	b.messages[string(key)] = message
-	b.states[string(key)] = state
+	b.messages[id] = message
+	b.states[id] = state
 	return state, nil
+}
+
+// message loads the immutable payload only for commands that need it.
+func (b *DeliveryBatch) message(key []byte) ([]byte, error) {
+	id := string(key)
+	data, present := b.messages[id]
+	if !present || data != nil {
+		return data, nil
+	}
+	value, closer, err := b.db.Get(key)
+	if err != nil {
+		return nil, err
+	}
+	defer closer.Close() //nolint:errcheck
+	data, _, err = repository.SplitStoredEvent(value)
+	if err != nil {
+		return nil, err
+	}
+	data = bytes.Clone(data)
+	b.messages[id] = data
+	return data, nil
+}
+
+func (b *DeliveryBatch) noteReceiptOverride(id string) {
+	if b.overrides == nil {
+		b.overrides = make(map[string]struct{})
+	}
+	b.overrides[id] = struct{}{}
 }
 
 func (b *DeliveryBatch) save(key []byte, state *DeliveryState) {
@@ -282,20 +336,17 @@ func (b *DeliveryBatch) save(key []byte, state *DeliveryState) {
 	b.dirty[string(key)] = true
 }
 
-// Flush writes each changed event once after all receipt mutations in the batch.
+// Flush writes each changed receipt once, without rewriting the event data.
 func (b *DeliveryBatch) Flush() error {
 	for key := range b.dirty {
 		data, err := marshalDeliveryState(b.states[key])
 		if err != nil {
 			return err
 		}
-		value, err := repository.EncodeStoredEvent(b.messages[key], data)
-		if err != nil {
+		if err := b.batch.Set(storage.EventReceiptKey([]byte(key)), data); err != nil {
 			return err
 		}
-		if err := b.batch.Set([]byte(key), value); err != nil {
-			return err
-		}
+		b.noteReceiptOverride(key)
 		delete(b.dirty, key)
 	}
 	return nil

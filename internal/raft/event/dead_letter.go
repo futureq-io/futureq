@@ -111,7 +111,11 @@ func (b *DeliveryBatch) archiveDeadLetter(message *deliverypb.StoredMessageMetad
 	}
 	if refs == 0 {
 		// Fan-out shares a single immutable archived payload across failures.
-		if err := b.batch.Set(append([]byte(deadLetterPayload), target.Key...), b.messages[string(target.Key)]); err != nil {
+		data, err := b.message(target.Key)
+		if err != nil {
+			return 0, err
+		}
+		if err := b.batch.Set(append([]byte(deadLetterPayload), target.Key...), data); err != nil {
 			return 0, err
 		}
 	}

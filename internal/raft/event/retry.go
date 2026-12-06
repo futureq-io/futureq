@@ -353,7 +353,10 @@ func (b *DeliveryBatch) startAttempt(state *DeliveryState, i uint32, previous *d
 }
 
 func (b *DeliveryBatch) retryMessage(key []byte, nowMs int64) (*deliverypb.StoredMessageMetadata, error) {
-	data := b.messages[string(key)]
+	data, err := b.message(key)
+	if err != nil {
+		return nil, err
+	}
 	if data == nil {
 		return nil, nil
 	}

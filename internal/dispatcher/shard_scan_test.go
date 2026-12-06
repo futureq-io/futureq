@@ -1149,6 +1149,11 @@ func (s *ShardScanSuite) TestScanProgressWhenStartupExceedsBudget() {
 							s.Require().NotEmpty(d.cursors[cursor].after)
 						}
 					}
+					if maintenance {
+						for range keys {
+							s.Require().Empty(collect().items, "receipt overrides are metadata, not delivery candidates")
+						}
+					}
 					s.Require().Empty(d.cursors[cursor].after, "reaching the end resets the cyclic cursor")
 					s.Require().Equal(keys[0], collect().items[0].Key, "a completed pass must revisit earlier keys")
 				})

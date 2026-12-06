@@ -72,7 +72,8 @@ func (s *DBContractSuite) TestEventCacheFencesCommitAndKeepsOtherKeysCurrent() {
 	event := batch.(*eventBatch)
 	failure := errors.New("storage commit failed")
 	event.Batch = &eventCommitHook{Batch: event.Batch, beforeCommit: func() error {
-		require.Empty(cache.Lookup(key))
+		value, _ := cache.Lookup(key)
+		require.Empty(value.Data)
 		_, _, _, err := cache.Load(s.db, key)
 		require.ErrorIs(err, ErrEventUpdating)
 		cache.WithCurrent(key, oldVersion, func() { s.Fail("used a receipt during mutation") })
@@ -89,13 +90,14 @@ func (s *DBContractSuite) TestEventCacheFencesCommitAndKeepsOtherKeysCurrent() {
 	require.NoError(err)
 	require.False(hit)
 	require.NotSame(oldVersion, retryVersion)
-	require.Equal([]byte("old"), value)
+	require.Equal([]byte("old"), value.Data)
 
 	batch = s.db.NewBatch()
 	defer batch.Close()
 	require.NoError(batch.Set(key, []byte("new")))
 	require.NoError(batch.Commit(Sync))
-	require.Equal([]byte("new"), cache.Lookup(key))
+	value, _ = cache.Lookup(key)
+	require.Equal([]byte("new"), value.Data)
 	cache.WithCurrent(key, retryVersion, func() { s.Fail("used a receipt replaced by commit") })
 }
 
@@ -134,7 +136,7 @@ func (s *DBContractSuite) TestEventCacheAdmitsSnapshotAfterUnrelatedWrite() {
 	require.NotNil(version, "an unrelated write in the same cache shard keeps the observation usable")
 	_, currentVersion, hit, err := cache.Load(s.db, key)
 	require.NoError(err)
-	require.True(hit)
+	require.False(hit, "the first validation checks for a receipt override")
 	require.Same(version, currentVersion)
 
 	batch = s.db.NewBatch()
@@ -177,6 +179,9 @@ func (s *DBContractSuite) TestEventCacheHitsAndUnrelatedWriteProceedDuringDelive
 	key, other := utils.EventKey(1, 2, 0), utils.EventKey(1, 2, 1)
 	version := cache.Observe(key, []byte("event"), cache.Revision())
 	require.NotNil(version)
+	_, currentVersion, _, err := cache.Load(s.db, key)
+	require.NoError(err)
+	require.Same(version, currentVersion)
 	batch := s.db.NewBatch()
 	defer batch.Close()
 	require.NoError(batch.Delete(other))
@@ -186,10 +191,10 @@ func (s *DBContractSuite) TestEventCacheHitsAndUnrelatedWriteProceedDuringDelive
 		go func() {
 			// A hit on this key must share the read lock. A write to
 			// another partition must be able to acquire its own lock.
-			value := cache.Lookup(key)
+			value, _ := cache.Lookup(key)
 			_, _, hit, err := cache.Load(s.db, key)
 			commitErr := batch.Commit(NoSync)
-			result <- string(value) == "event" && hit && err == nil && commitErr == nil
+			result <- string(value.Data) == "event" && hit && err == nil && commitErr == nil
 		}()
 		select {
 		case proceeded = <-result:
@@ -246,9 +251,12 @@ func (s *DBContractSuite) TestEventCacheBatchesMutationsByShard() {
 		return nil
 	}}
 	require.NoError(batch.Commit(Sync))
-	require.Equal([]byte("last"), cache.Lookup(rewrite))
-	require.Nil(cache.Lookup(remove))
-	require.Equal([]byte("updated"), cache.Lookup(other))
+	value, _ := cache.Lookup(rewrite)
+	require.Equal([]byte("last"), value.Data)
+	value, _ = cache.Lookup(remove)
+	require.Nil(value.Data)
+	value, _ = cache.Lookup(other)
+	require.Equal([]byte("updated"), value.Data)
 	require.True(cache.WithCurrent(unchanged, versions[2], func() {}))
 }
 
@@ -264,13 +272,106 @@ func (s *DBContractSuite) TestEventCacheUsesConfiguredPreloadCount() {
 			keys[i] = utils.EventKey(1, 2, uint64(i))
 			cache.Observe(keys[i], []byte("event"), cache.Revision())
 		}
-		require.Nil(cache.Lookup(keys[0]), "cache evicts at the configured message count")
+		value, _ := cache.Lookup(keys[0])
+		require.Nil(value.Data, "cache evicts at the configured message count")
 		for _, key := range keys[1:] {
-			require.Equal([]byte("event"), cache.Lookup(key))
+			value, _ := cache.Lookup(key)
+			require.Equal([]byte("event"), value.Data)
 		}
 	}
 	ConfigureEventCache(s.db, 0)
 	require.Nil(EventCacheFor(s.db))
+}
+
+func (s *DBContractSuite) TestEventCacheReceiptUpdateKeepsPayloadAndFencesOldVersion() {
+	ConfigureEventCache(s.db, 1)
+	cache := EventCacheFor(s.db)
+	require := s.Require()
+	key := utils.EventKey(1, 2, 1)
+	batch := s.db.NewBatch()
+	data := bytes.Repeat([]byte{0x42}, 32*1024)
+	require.NoError(batch.Set(key, data))
+	require.NoError(batch.Commit(Sync))
+	require.NoError(batch.Close())
+	first, oldVersion, _, err := cache.Load(s.db, key)
+	require.NoError(err)
+	require.Nil(first.Receipt)
+
+	override := []byte("receipt override")
+	mutation := s.db.NewBatch().(*eventBatch)
+	defer mutation.Close()
+	mutation.Batch = &eventCommitHook{Batch: mutation.Batch, beforeCommit: func() error {
+		_, _, _, err := cache.Load(s.db, key)
+		require.ErrorIs(err, ErrEventUpdating)
+		require.False(cache.WithCurrent(key, oldVersion, func() {}))
+		return nil
+	}}
+	require.NoError(mutation.Set(EventReceiptKey(key), override))
+	require.NoError(mutation.Commit(Sync))
+	updated, version, hit, err := cache.Load(s.db, key)
+	require.NoError(err)
+	require.True(hit)
+	require.Same(&first.Data[0], &updated.Data[0], "only the override changes")
+	require.Equal(override, updated.Receipt)
+	require.NotSame(oldVersion, version)
+
+	cache.Observe(utils.EventKey(1, 2, 2), []byte("other event"), cache.Revision())
+	cache.Observe(key, data, cache.Revision())
+	reloaded, _, _, err := cache.Load(s.db, key)
+	require.NoError(err)
+	require.Equal(override, reloaded.Receipt, "discovery after eviction must load the override")
+}
+
+func (s *DBContractSuite) TestEventCacheReusesRecentlyPublishedInlineReceipt() {
+	ConfigureEventCache(s.db, 1)
+	cache := EventCacheFor(s.db)
+	require := s.Require()
+	key := utils.EventKey(1, 2, 1)
+	batch := s.db.NewBatch()
+	require.NoError(SetPublishedEvent(batch, key, []byte("published event")))
+	require.NoError(batch.Commit(Sync))
+	require.NoError(batch.Close())
+
+	version := cache.Observe(key, []byte("published event"), cache.Revision())
+	value, current, hit, err := cache.Load(s.db, key)
+	require.NoError(err)
+	require.True(hit, "publication proves there is no override")
+	require.Same(version, current)
+	require.Nil(value.Receipt)
+
+	cache.SetRestoring(true)
+	batch = s.db.NewBatch()
+	require.NoError(batch.Set(EventReceiptKey(key), []byte("restored receipt")))
+	require.NoError(batch.Commit(Sync))
+	require.NoError(batch.Close())
+	cache.SetRestoring(false)
+	cache.Observe(key, []byte("published event"), cache.Revision())
+	value, _, hit, err = cache.Load(s.db, key)
+	require.NoError(err)
+	require.False(hit, "recovery invalidates the publication proof")
+	require.Equal([]byte("restored receipt"), value.Receipt)
+}
+
+func (s *DBContractSuite) TestEventCacheEvictedVersionReleasesEvent() {
+	ConfigureEventCache(s.db, 1)
+	cache := EventCacheFor(s.db)
+	key := utils.EventKey(1, 2, 1)
+	evicted := make(chan struct{})
+	version := cache.Observe(key, bytes.Repeat([]byte{0x42}, 32*1024), cache.Revision())
+	version.Retain()
+	defer version.Release()
+	entry := cache.shard([utils.EventKeySize]byte(key)).entries[[utils.EventKeySize]byte(key)].Value.(*cachedEvent)
+	runtime.AddCleanup(entry, func(done chan struct{}) { close(done) }, evicted)
+	cache.Observe(utils.EventKey(1, 2, 2), []byte("other event"), cache.Revision())
+	s.Require().Eventually(func() bool {
+		runtime.GC()
+		select {
+		case <-evicted:
+			return true
+		default:
+			return false
+		}
+	}, 2*time.Second, 10*time.Millisecond, "a live version must not keep an evicted event reachable")
 }
 
 func (s *DBContractSuite) TestTopicCacheRevisionTracksSuccessfulEventWrites() {

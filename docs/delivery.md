@@ -38,7 +38,8 @@ future setting is zero and when the future cache is full.
 
 A timer wakes at eligible cached deadlines. Destinations were already frozen at
 publication and stored in the same event value as the payload. Discovery reads
-them together. The broker keeps a bounded cache of encoded events. Writes fence
+them together. Later ACKs and retry updates store a separate receipt override.
+The broker caches encoded events and their current overrides. Writes fence
 the affected key before committing, then update or evict that key. Dispatch and
 the sender check the event's current version, and an in-flight delivery gives
 its event priority in the cache until its tracking is released. ACK apply can

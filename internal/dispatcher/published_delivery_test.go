@@ -535,6 +535,8 @@ func (s *PublishedDeliverySuite) TestPublishedAcknowledgementsReuseSentEvent() {
 			s.Require().Zero(observed.reads, "the final ACK never loads or copies the stored payload")
 			_, _, err = observed.DB.Get(key)
 			s.Require().ErrorIs(err, storage.ErrNotFound)
+			_, _, err = observed.DB.Get(storage.EventReceiptKey(key))
+			s.Require().ErrorIs(err, storage.ErrNotFound, "the final ACK deletes the receipt override")
 		})
 	}
 }

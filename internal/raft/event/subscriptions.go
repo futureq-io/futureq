@@ -54,10 +54,10 @@ func ReadSubscription(db storage.DB, topic, group, subscriber string) (*delivery
 	}
 	return readSubscriptionKey(db, key)
 }
-func ReadSubscriptionRecipient(db storage.DB, recipient string) (*deliverypb.SubscriptionRecord, error) {
+func ReadSubscriptionRecipient(db storage.Getter, recipient string) (*deliverypb.SubscriptionRecord, error) {
 	return readSubscriptionKey(db, []byte(subscriptionGenerationPrefix+recipient))
 }
-func readSubscriptionKey(db storage.DB, key []byte) (*deliverypb.SubscriptionRecord, error) {
+func readSubscriptionKey(db storage.Getter, key []byte) (*deliverypb.SubscriptionRecord, error) {
 	data, closer, err := db.Get(key)
 	if errors.Is(err, storage.ErrNotFound) {
 		return nil, nil

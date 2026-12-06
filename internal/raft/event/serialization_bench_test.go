@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 
@@ -38,10 +39,7 @@ func BenchmarkDeliveryAckOverlay(b *testing.B) {
 				b.Fatal(err)
 			}
 			batch := db.NewBatch()
-			if err := batch.Set(key, []byte("payload")); err != nil {
-				b.Fatal(err)
-			}
-			value, err := repository.EncodeStoredEvent(nil, data)
+			value, err := repository.EncodeStoredEvent(bytes.Repeat([]byte{0x42}, 32*1024), data)
 			if err != nil {
 				b.Fatal(err)
 			}

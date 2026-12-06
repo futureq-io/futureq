@@ -1,6 +1,7 @@
 package dispatcher
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -181,7 +182,8 @@ func (s *DeliveryLedgerSuite) TestPrepareBatchValidatesManifestHitsWithoutEncodi
 
 type ledgerWriteFailureDB struct {
 	storage.DB
-	fail error
+	receipt []byte
+	fail    error
 }
 
 func (db *ledgerWriteFailureDB) NewBatch() storage.Batch {
@@ -194,7 +196,7 @@ type ledgerWriteFailureBatch struct {
 }
 
 func (b *ledgerWriteFailureBatch) Set(k, v []byte) error {
-	if len(k) == utils.EventKeySize && b.db.fail != nil {
+	if bytes.Equal(k, b.db.receipt) && b.db.fail != nil {
 		return b.db.fail
 	}
 	return b.Batch.Set(k, v)
@@ -207,7 +209,7 @@ func (s *DeliveryLedgerSuite) TestStandaloneReceiptFlushFailureDoesNotPublishSta
 				d, ledger := newPreloadTest(&s.Suite, engine)
 				key := putPipelineEvent(&s.Suite, d, "orders", 1, time.Now().UnixMilli())
 				failure := errors.New("receipt write failed")
-				observed := &ledgerWriteFailureDB{DB: d.db, fail: failure}
+				observed := &ledgerWriteFailureDB{DB: d.db, receipt: storage.EventReceiptKey(key), fail: failure}
 				ledger.db = observed
 				ledger.recipients = func(string) (uint64, []string, bool) { return 1, []string{"g:a", "g:b"}, true }
 				prepare := func() error {
