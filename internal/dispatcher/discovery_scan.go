@@ -42,6 +42,7 @@ type discoveryScanner struct {
 	repairContinues        bool
 	tracksRevision         bool
 	snapshotRevision       uint64
+	eventObservation       *storage.EventObservation
 	sharedSnapshot         bool
 	tracksSnapshotRevision bool
 }
@@ -95,12 +96,20 @@ type dueScanWork struct {
 	commandSize     raft.DeliveryPrepareSizer
 	payloadDeferred bool
 	failed          bool
+	emptyRange      bool
 }
 
 func (s *discoveryScanner) dueScanFull(chunk *deliveryChunk, work *dueScanWork) bool {
 	return work.payloadDeferred || s.payload.full() || work.examined >= s.limits.Examined ||
 		len(chunk.items) >= s.limits.Candidates || work.bytes >= s.limits.Bytes ||
 		(work.examined > 0 && time.Since(work.started) >= s.limits.WorkTime) || !s.hub.DeliveryPermitted()
+}
+
+func (s *discoveryScanner) beginObservation() (*storage.EventObservation, uint64, bool) {
+	if s.sharedSnapshot {
+		return s.eventObservation, s.snapshotRevision, s.tracksSnapshotRevision
+	}
+	return beginEventObservation(s.db)
 }
 
 // collectDueRange scans one shard's due-time window. An empty result from an
@@ -119,9 +128,9 @@ func (s *discoveryScanner) collectDueRange(topic string, view InterestView, curs
 		cursor.after, cursor.upper = nil, nil
 		return false
 	}
-	revision, tracked := s.snapshotRevision, s.tracksSnapshotRevision
-	if !s.sharedSnapshot {
-		revision, tracked = eventRevision(s.db)
+	observation, revision, tracked := s.beginObservation()
+	if observation != nil && !s.sharedSnapshot {
+		defer observation.Close()
 	}
 	iter, err := s.discoverySource().NewIter(&storage.IterOptions{LowerBound: lower, UpperBound: upper})
 	if err != nil {
@@ -147,10 +156,10 @@ func (s *discoveryScanner) collectDueRange(topic string, view InterestView, curs
 		}
 		cursor.upper = append(append([]byte(nil), iter.Key()...), 0)
 	}
-	events := storage.EventCacheFor(s.db)
 	startAfter := cursor.after
 	valid := iter.First()
 	empty := !valid
+	work.emptyRange = empty
 	for valid {
 		// Iterator setup may consume the entire time budget. Examine one key
 		// before yielding on time so repeated scans can advance the cursor.
@@ -198,8 +207,8 @@ func (s *discoveryScanner) collectDueRange(topic string, view InterestView, curs
 			continue
 		}
 		payload.revision, payload.tracked = revision, tracked
-		if events != nil {
-			payload.version = events.Observe(key, value, revision)
+		if observation != nil && payload.receipt != nil {
+			payload.version = observation.Observe(key, value)
 		}
 		msg := payload.message
 		now := time.Now().UnixMilli()
@@ -273,7 +282,6 @@ func (s *discoveryScanner) collectMaintenance(cursor *scanCursor) (deliveryChunk
 	}
 	defer iter.Close() //nolint:errcheck
 	examined, bytesRead := 0, 0
-	view := storage.IteratorGetter(s.db, iter)
 	var commandSize raft.DeliveryPrepareSizer
 	valid := iter.First()
 	for valid {
@@ -290,7 +298,7 @@ func (s *discoveryScanner) collectMaintenance(cursor *scanCursor) (deliveryChunk
 			valid = iter.Next()
 			continue
 		}
-		receipt, err := repository.CurrentEventReceipt(view, key, value)
+		payload, receipt, err := repository.SplitStoredEvent(value)
 		if err != nil || len(receipt) == 0 {
 			valid = iter.Next()
 			continue
@@ -319,11 +327,6 @@ func (s *discoveryScanner) collectMaintenance(cursor *scanCursor) (deliveryChunk
 			}
 		}
 
-		payload, _, err := repository.SplitStoredEvent(value)
-		if err != nil {
-			valid = iter.Next()
-			continue
-		}
 		var msg deliverypb.StoredMessageMetadata
 		err = proto.UnmarshalOptions{DiscardUnknown: true}.Unmarshal(payload, &msg)
 		if err != nil {
@@ -381,9 +384,9 @@ func (s *discoveryScanner) preloadTopic(topic string, p *topicPreload, view Inte
 	if !view.sharded {
 		upper = utils.DueUpperBound(hash, last)
 	}
-	revision, tracked := s.snapshotRevision, s.tracksSnapshotRevision
-	if !s.sharedSnapshot {
-		revision, tracked = eventRevision(s.db)
+	observation, revision, tracked := s.beginObservation()
+	if observation != nil && !s.sharedSnapshot {
+		defer observation.Close()
 	}
 	iter, err := openDiscoveryIterator(s.discoverySource(), view, hash, lower, upper, earliest, last, started.Add(s.limits.WorkTime), s.shards)
 	if err != nil {
@@ -392,7 +395,6 @@ func (s *discoveryScanner) preloadTopic(topic string, p *topicPreload, view Inte
 	}
 	defer iter.Close() //nolint:errcheck
 	examined, bytesRead := 0, 0
-	events := storage.EventCacheFor(s.db)
 	valid := iter.First()
 	for valid {
 		if s.payload.full() || loaded >= slots || examined >= s.limits.Examined || bytesRead >= s.limits.Bytes ||
@@ -438,8 +440,8 @@ func (s *discoveryScanner) preloadTopic(topic string, p *topicPreload, view Inte
 			if err == nil {
 				msg := payload.message
 				payload.revision, payload.tracked = revision, tracked
-				if events != nil {
-					payload.version = events.Observe(key, value, revision)
+				if observation != nil && payload.receipt != nil {
+					payload.version = observation.Observe(key, value)
 				}
 				candidate.payload = payload
 				candidate.due = msg.EnqueuedAtUnixMs + msg.DelayMs
@@ -604,10 +606,10 @@ func (s *discoveryScanner) collectStandaloneDue(topic string, hash, last uint64,
 		// With a single candidate slot, one pass may serve only one path.
 		scan.forwardFirst = false
 		s.collectStandaloneForward(topic, hash, last, view, scan, revision, shards, tracked, chunk, work, first)
-		s.collectStandaloneRepair(topic, hash, last, view, scan, chunk, work)
+		s.collectStandaloneRepair(topic, hash, last, view, scan, revision, shards, tracked, chunk, work)
 		return
 	}
-	s.collectStandaloneRepair(topic, hash, last, view, scan, chunk, work)
+	s.collectStandaloneRepair(topic, hash, last, view, scan, revision, shards, tracked, chunk, work)
 	scan.forwardFirst = s.limits.Candidates == 1 && len(chunk.items) == 1
 	s.collectStandaloneForward(topic, hash, last, view, scan, revision, shards, tracked, chunk, work, first)
 }
@@ -627,10 +629,14 @@ func (s *discoveryScanner) collectStandaloneForward(topic string, hash, last uin
 				break
 			}
 			lower, upper, end := dueShardBounds(hash, last, slot)
+			before := state.forward.after
 			examined := work.examined
 			empty := s.collectDueRange(topic, view, &state.forward, lower, upper, chunk, work, true)
 			if examined == work.examined {
 				work.examined++ // charge the iterator seek even for an empty shard
+			}
+			if state.repairEmpty && !bytes.Equal(before, state.forward.after) {
+				state.repairEmpty = false
 			}
 			state.notBefore, state.revision = 0, slotRevision
 			if empty && tracked && !s.dueScanFull(chunk, work) {
@@ -656,7 +662,7 @@ func (s *discoveryScanner) collectStandaloneForward(topic string, hash, last uin
 	}
 }
 
-func (s *discoveryScanner) collectStandaloneRepair(topic string, hash, last uint64, view InterestView, scan *shardedDueScan, chunk *deliveryChunk, forwardWork *dueScanWork) {
+func (s *discoveryScanner) collectStandaloneRepair(topic string, hash, last uint64, view InterestView, scan *shardedDueScan, revision uint64, shards *storage.TopicRevisionSnapshot, tracked bool, chunk *deliveryChunk, forwardWork *dueScanWork) {
 	available := s.limits.Candidates - len(chunk.items)
 	if available <= 0 || (scan.repairNext == 0 && scan.repairTargetSlot == 0) {
 		return
@@ -690,9 +696,14 @@ func (s *discoveryScanner) collectStandaloneRepair(topic string, hash, last uint
 	for scan.repairNext != 0 && !repair.dueScanFull(chunk, &work) {
 		slot := scan.repairNext
 		state := scan.state[slot]
-		if len(state.forward.after) != 0 {
+		slotRevision := scanSlotRevision(revision, shards, slot)
+		if len(state.forward.after) != 0 && (!tracked || !state.repairEmpty || slotRevision != state.repairRevision) {
 			lower, dueEnd, _ := dueShardBounds(hash, last, slot)
 			before := state.cursor
+			// An empty seek from the shard start can prove the entire
+			// range behind the forward cursor empty at this revision.
+			fullRange := len(before.after) == 0 && len(before.upper) == 0 && bytes.Compare(dueEnd, state.forward.after) >= 0
+			work.emptyRange = false
 			if state.cursor.upper == nil {
 				state.cursor.upper = state.forward.after
 			}
@@ -700,6 +711,8 @@ func (s *discoveryScanner) collectStandaloneRepair(topic string, hash, last uint
 			repair.collectDueRange(topic, view, &state.cursor, lower, dueEnd, chunk, &work, false)
 			if work.failed {
 				state.cursor = before
+			} else if tracked && fullRange && work.emptyRange {
+				state.repairEmpty, state.repairRevision = true, slotRevision
 			}
 			if work.examined == examined {
 				work.examined++ // charge the seek, including an empty range

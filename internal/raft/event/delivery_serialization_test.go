@@ -1,19 +1,19 @@
 package raft
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
+	"github.com/futureq-io/protocol/proto/go/delivery"
+	"google.golang.org/protobuf/proto"
 	"math"
 	"strings"
 	"testing"
 
+	"github.com/futureq-io/futureq/internal/repository"
 	"github.com/futureq-io/futureq/internal/storage"
 	"github.com/futureq-io/futureq/pkg/utils"
-	"github.com/futureq-io/protocol/proto/go/delivery"
 	"github.com/futureq-io/stormoar/v4/statemachine"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 )
 
 func TestDeliveryPrepareSizeMatchesProtobuf(t *testing.T) {
@@ -70,7 +70,6 @@ func TestDeliveryPrepareValidationExactByteBoundary(t *testing.T) {
 
 type receiptWriteDB struct {
 	storage.DB
-	receipt []byte
 	sets    map[string]int
 	fail    error
 	commits int
@@ -86,10 +85,12 @@ type receiptWriteBatch struct {
 }
 
 func (b *receiptWriteBatch) Set(key, value []byte) error {
-	if bytes.Equal(key, b.db.receipt) && b.db.fail != nil {
-		return b.db.fail
+	if _, receipt, _ := repository.SplitStoredEvent(value); len(receipt) > 0 {
+		if b.db.fail != nil {
+			return b.db.fail
+		}
+		b.db.sets[string(key)]++
 	}
-	b.db.sets[string(key)]++
 	return b.Batch.Set(key, value)
 }
 func (b *receiptWriteBatch) Commit(mode storage.SyncMode) error {
@@ -101,10 +102,9 @@ func TestDeliveryCoalescesReceiptsAcrossRaftEntries(t *testing.T) {
 	for _, complete := range []bool{false, true} {
 		t.Run(fmt.Sprintf("complete=%t", complete), func(t *testing.T) {
 			sm, db := newDeliveryTestSM(t)
-			key := utils.EventKey(1, 2, 1)
-			receiptKey := storage.EventReceiptKey(key)
-			observed := &receiptWriteDB{DB: db, receipt: receiptKey, sets: map[string]int{}}
+			observed := &receiptWriteDB{DB: db, sets: map[string]int{}}
 			sm.db = observed
+			key := utils.EventKey(1, 2, 1)
 			store, err := MarshalStoreBatchCmd([]StoreBatchItem{{ID: 1, Bucket: 1, TopicHash: 2, Msg: []byte("payload")}})
 			require.NoError(t, err)
 			prepare, err := MarshalPrepareDeliveryBatchCmd([]DeliveryPrepare{{Key: key, Epoch: 1, Recipients: []string{"g:a", "g:b", "g:c"}}})
@@ -132,12 +132,11 @@ func TestDeliveryCoalescesReceiptsAcrossRaftEntries(t *testing.T) {
 			require.True(t, refreshed.Needs("g:b"), "later ACKs cannot change an earlier preparation result")
 			state, err := ReadDeliveryState(db, key)
 			require.NoError(t, err)
-			require.Equal(t, 1, observed.sets[string(key)], "the only payload write is the initial publish")
 			if complete {
 				require.Nil(t, state)
-				require.Zero(t, observed.sets[string(receiptKey)], "completed receipts need no storage encoding")
+				require.Zero(t, observed.sets[string(key)], "completed receipts need no storage encoding")
 			} else {
-				require.Equal(t, 1, observed.sets[string(receiptKey)], "one final receipt write across all commands")
+				require.Equal(t, 1, observed.sets[string(key)], "one final receipt write across all commands")
 				require.Equal(t, uint64(2), state.Epoch)
 				require.False(t, state.Needs("g:a"))
 				require.False(t, state.Needs("g:b"))
@@ -150,9 +149,9 @@ func TestDeliveryCoalescesReceiptsAcrossRaftEntries(t *testing.T) {
 func TestDeliveryFlushFailureAbortsRaftBatch(t *testing.T) {
 	sm, db := newDeliveryTestSM(t)
 	failure := errors.New("receipt write failed")
-	key := utils.EventKey(1, 2, 1)
-	observed := &receiptWriteDB{DB: db, receipt: storage.EventReceiptKey(key), sets: map[string]int{}, fail: failure}
+	observed := &receiptWriteDB{DB: db, sets: map[string]int{}, fail: failure}
 	sm.db = observed
+	key := utils.EventKey(1, 2, 1)
 	store, err := MarshalStoreBatchCmd([]StoreBatchItem{{ID: 1, Bucket: 1, TopicHash: 2, Msg: []byte("payload")}})
 	require.NoError(t, err)
 	prepare, err := MarshalPrepareDeliveryCmd(key, 1, []string{"g:a"})

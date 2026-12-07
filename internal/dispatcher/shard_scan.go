@@ -142,11 +142,13 @@ type repairRange struct {
 }
 
 type shardDueState struct {
-	cursor    scanCursor
-	forward   scanCursor // standalone only, retains its position at the end of a scan
-	revision  uint64
-	notBefore uint64
-	peek      bool // the bounded due range was empty; check for live keys
+	cursor         scanCursor
+	forward        scanCursor // standalone only, retains its position at the end of a scan
+	revision       uint64
+	notBefore      uint64
+	peek           bool // the bounded due range was empty; check for live keys
+	repairEmpty    bool
+	repairRevision uint64
 }
 
 // A discovery lane owns this state until its result is returned to the

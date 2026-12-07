@@ -488,7 +488,7 @@ func (s *PreloadSuite) TestFullMessageCacheAvoidsFinalPayloadReadAndOwnsBytes() 
 			require.EqualValues(2, observed.payloadReads.Load(), "preparation checks for a receipt before applying one")
 			observed.payloadReads.Store(0)
 			require.Equal(1, d.deliverChunk(chunk, states))
-			require.Zero(observed.payloadReads.Load(), "dispatch rechecks the override without rereading the cached payload")
+			require.EqualValues(1, observed.payloadReads.Load(), "legacy preparation rechecks the receipt without decoding the cached payload")
 			require.Equal([]byte("payload"), (<-ch).Payload)
 		})
 	}
@@ -911,7 +911,7 @@ func (s *PreloadSuite) TestImmutableCachedPayloadSurvivesOtherCommits() {
 			s.Require().EqualValues(2, observed.payloadReads.Load(), "preparation reads the event in the ledger and in apply")
 			observed.payloadReads.Store(0)
 			s.Require().Equal(1, d.deliverChunk(chunk, states))
-			s.Require().Zero(observed.payloadReads.Load(), "dispatch only rechecks the prepared receipt")
+			s.Require().EqualValues(1, observed.payloadReads.Load(), "dispatch only rechecks the prepared receipt")
 			s.Require().Equal([]byte("payload"), (<-ch).Payload)
 		})
 	}
@@ -971,15 +971,13 @@ func (s *PreloadSuite) TestImmutableCacheUsesRestoredReceipt() {
 				var stream bytes.Buffer
 				if restore == "partial-ack" {
 					s.Require().NoError(ledger.Acknowledge([]raft.DeliveryAck{{Key: key, Recipient: "g:a"}}))
-					for _, record := range [][]byte{key, storage.EventReceiptKey(key)} {
-						value, closer, err := d.db.Get(record)
-						s.Require().NoError(err)
-						s.Require().NoError(binary.Write(&stream, binary.LittleEndian, uint32(len(record))))
-						stream.Write(record)
-						s.Require().NoError(binary.Write(&stream, binary.LittleEndian, uint32(len(value))))
-						stream.Write(value)
-						s.Require().NoError(closer.Close())
-					}
+					value, closer, err := d.db.Get(key)
+					s.Require().NoError(err)
+					s.Require().NoError(binary.Write(&stream, binary.LittleEndian, uint32(len(key))))
+					stream.Write(key)
+					s.Require().NoError(binary.Write(&stream, binary.LittleEndian, uint32(len(value))))
+					stream.Write(value)
+					s.Require().NoError(closer.Close())
 				}
 				repo, err := repository.NewEventRepository(d.db, zap.NewNop(), d.TimeBucket)
 				s.Require().NoError(err)
@@ -1054,7 +1052,11 @@ func (s *PreloadSuite) TestImmutableCacheLoadsMissingPayload() {
 					delete(chunk.payloads, string(key))
 				}
 				s.Require().Equal(1, d.deliverChunk(chunk, states))
-				s.Require().EqualValues(1, observed.payloadReads.Load())
+				expectedReads := 1
+				if stage == "preparation" {
+					expectedReads++ // preparation refills the payload, then dispatch checks the committed receipt
+				}
+				s.Require().EqualValues(expectedReads, observed.payloadReads.Load())
 				s.Require().Equal([]byte("payload"), (<-ch).Payload)
 			})
 		}

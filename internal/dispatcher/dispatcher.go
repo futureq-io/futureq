@@ -388,7 +388,7 @@ func (d *Dispatcher) deliverChunk(chunk deliveryChunk, states map[string]*raft.D
 		var readStarted time.Time
 		var version *storage.EventVersion
 		if events != nil {
-			var value storage.EventValue
+			var value []byte
 			var hit bool
 			started := time.Now()
 			value, version, hit, err = events.Load(d.db, item.Key)
@@ -397,7 +397,7 @@ func (d *Dispatcher) deliverChunk(chunk deliveryChunk, states map[string]*raft.D
 			}
 			if err == nil {
 				switch {
-				case version == payload.version && msg != nil && value.Receipt == nil:
+				case version == payload.version && msg != nil:
 					metrics.DeliveryPayloadCacheTotal.WithLabelValues("cache").Inc()
 				case msg != nil:
 					metrics.DeliveryPayloadCacheTotal.WithLabelValues("cache").Inc()
@@ -407,24 +407,15 @@ func (d *Dispatcher) deliverChunk(chunk deliveryChunk, states map[string]*raft.D
 					if !hit {
 						metrics.DeliveryPayloadReadsTotal.Inc()
 					}
-					payload, err = decodePayload(value.Data, "delivery")
+					payload, err = decodePayload(value, "delivery")
 					msg, current = payload.message, payload.receipt
-					if err == nil && value.Receipt != nil {
-						current, err = raft.UnmarshalDeliveryState(value.Receipt)
-					}
 				}
 			}
 		} else if msg != nil && usesReceipts {
 			metrics.DeliveryPayloadCacheTotal.WithLabelValues("cache").Inc()
 			revision, tracked := eventRevision(d.db)
-			readStarted = time.Now()
-			if d.PublishedReceipts && tracked && payload.tracked && revision == payload.revision {
-				var override []byte
-				override, err = storage.ReadEventReceipt(d.db, item.Key)
-				if err == nil && override != nil {
-					current, err = raft.UnmarshalDeliveryState(override)
-				}
-			} else {
+			if !d.PublishedReceipts || !tracked || !payload.tracked || revision != payload.revision {
+				readStarted = time.Now()
 				current, err = raft.ReadDeliveryState(d.db, item.Key)
 			}
 		} else {
@@ -523,18 +514,7 @@ func (d *Dispatcher) readPayload(key []byte, stage string) (cachedPayload, error
 		return cachedPayload{}, err
 	}
 	defer closer.Close() //nolint:errcheck
-	payload, err := decodePayload(value, stage)
-	if err != nil {
-		return cachedPayload{}, err
-	}
-	override, err := storage.ReadEventReceipt(d.db, key)
-	if err != nil {
-		return cachedPayload{}, err
-	}
-	if override != nil {
-		payload.receipt, err = raft.UnmarshalDeliveryState(override)
-	}
-	return payload, err
+	return decodePayload(value, stage)
 }
 
 // collectScheduledTopic alternates cached chunks with live due scans. Even a
@@ -725,6 +705,7 @@ type discoveryJob struct {
 	probeLayouts           bool
 	tracksRevision         bool
 	snapshotRevision       uint64
+	eventObservation       *storage.EventObservation
 	sharedSnapshot         bool
 	tracksSnapshotRevision bool
 	payloadAdmission       scanPayloadAdmission
@@ -799,6 +780,7 @@ func (d *Dispatcher) discover(job discoveryJob) discoveryResult {
 	scanner.skipKeys = func(key [utils.EventKeySize]byte) bool { return job.assigned[key] || job.owner.hasKey(key) }
 	scanner.shards, scanner.source = job.shards, job.source
 	scanner.snapshotRevision, scanner.sharedSnapshot, scanner.tracksSnapshotRevision = job.snapshotRevision, job.sharedSnapshot, job.tracksSnapshotRevision
+	scanner.eventObservation = job.eventObservation
 	scanner.revision, scanner.tracksRevision = job.revision, job.tracksRevision
 	scanner.shardRevisions = job.shardRevisions
 	scanner.payload = job.payloadAdmission
@@ -1493,8 +1475,14 @@ func (d *Dispatcher) runDiscoveryPass(ctx context.Context, jobs []discoveryJob, 
 	var source storage.IteratorSource = d.db
 	snapshots, canShareSnapshot := d.db.(storage.IteratorSnapshotter)
 	sharedSnapshot := len(jobs) > 1 && canShareSnapshot
-	revision, tracked := eventRevision(d.db)
+	var observation *storage.EventObservation
+	var revision uint64
+	var tracked bool
 	if sharedSnapshot {
+		observation, revision, tracked = beginEventObservation(d.db)
+		if observation != nil {
+			defer observation.Close()
+		}
 		snapshot := snapshots.NewIteratorSnapshot()
 		defer func() {
 			if err := snapshot.Close(); err != nil {
@@ -1529,6 +1517,7 @@ func (d *Dispatcher) runDiscoveryPass(ctx context.Context, jobs []discoveryJob, 
 			return
 		}
 		job.snapshotRevision, job.sharedSnapshot, job.tracksSnapshotRevision = revision, sharedSnapshot, tracked
+		job.eventObservation = observation
 		job.source, job.now = source, now
 		job.payloadAdmission = admission
 		result := d.discover(job)

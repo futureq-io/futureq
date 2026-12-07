@@ -260,15 +260,6 @@ func (pi *pebbleIterator) Valid() bool   { return pi.iter.Valid() }
 func (pi *pebbleIterator) Key() []byte   { return pi.iter.Key() }
 func (pi *pebbleIterator) Value() []byte { return pi.iter.Value() }
 func (pi *pebbleIterator) Error() error  { return pi.iter.Error() }
-
-func (pi *pebbleIterator) Get(key []byte) ([]byte, io.Closer, error) {
-	value, closer, err := pi.snap.Get(key)
-	if errors.Is(err, pebble.ErrNotFound) {
-		err = ErrNotFound
-	}
-	return value, closer, err
-}
-
 func (pi *pebbleIterator) Close() error {
 	pi.empty.finish(pi.probe, nil)
 	pi.probe = nil

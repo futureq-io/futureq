@@ -911,12 +911,11 @@ func (h *Hub) RestoreStandaloneEpoch(db storage.DB) (err error) {
 		}
 	}()
 	var epoch uint64
-	view := storage.IteratorGetter(db, iter)
 	for iter.First(); iter.Valid(); iter.Next() {
 		if len(iter.Key()) != utils.EventKeySize {
 			continue
 		}
-		receipt, err := repository.CurrentEventReceipt(view, iter.Key(), iter.Value())
+		_, receipt, err := repository.SplitStoredEvent(iter.Value())
 		if err != nil {
 			return fmt.Errorf("read standalone delivery epoch: %w", err)
 		}

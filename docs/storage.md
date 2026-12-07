@@ -28,9 +28,9 @@ largest layout uses 65,536 shards. Time buckets above the 55-bit maximum use
 the final time bucket. Clustered publishes use slot zero for these buckets.
 Delivery checks the exact scheduled time stored in the message.
 
-The event value stores the protobuf message and its publish-time receipt under one key. A broker-private length-delimited protobuf field at the start of the value contains the receipt, so delivery-state readers can skip decoding the payload. Partial ACKs and durable retry updates write only the current receipt under `metadata/event-receipt/` followed by the event key. Once present, that receipt takes precedence. The broker deletes both records when delivery completes or the event expires. The 25-byte event key doubles as the opaque `delivery_tag` consumers echo back on ACK.
+The event value stores the protobuf message and its delivery receipt under one key. A broker-private length-delimited protobuf field at the start of the value contains the receipt, so delivery-state readers can skip decoding the payload. Partial ACKs and durable retry updates rewrite the event value. The 25-byte key doubles as the opaque `delivery_tag` consumers echo back on ACK.
 
-Development databases and snapshots using the previous `metadata/delivery/` receipt keys require a reset.
+Development databases and snapshots with separate receipt keys require a reset.
 
 Reset development databases, Raft logs, and snapshots created with the previous
 24-byte key format before starting this version.

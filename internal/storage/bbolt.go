@@ -328,14 +328,6 @@ func (bi *boltIterator) Valid() bool   { return !bi.done && bi.curKey != nil }
 func (bi *boltIterator) Key() []byte   { return bi.curKey }
 func (bi *boltIterator) Value() []byte { return bi.curVal }
 
-func (bi *boltIterator) Get(key []byte) ([]byte, io.Closer, error) {
-	value := bi.cursor.Bucket().Get(key)
-	if value == nil {
-		return nil, nil, ErrNotFound
-	}
-	return value, io.NopCloser(nil), nil
-}
-
 // Error always returns nil for bbolt — range exhaustion surfaces as nil keys
 // from Next()/First(), not as deferred error values.
 func (bi *boltIterator) Error() error { return nil }

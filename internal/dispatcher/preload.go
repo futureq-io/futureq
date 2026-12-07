@@ -57,13 +57,18 @@ func decodePayload(value []byte, stage string) (cachedPayload, error) {
 }
 
 func eventRevision(db storage.DB) (uint64, bool) {
-	if events := storage.EventCacheFor(db); events != nil {
-		return events.Revision(), true
-	}
 	if revision, ok := db.(storage.CacheRevisioner); ok {
 		return revision.CacheRevision(), true
 	}
 	return 0, false
+}
+
+func beginEventObservation(db storage.DB) (*storage.EventObservation, uint64, bool) {
+	if events := storage.EventCacheFor(db); events != nil {
+		return events.BeginObservation(), 0, false
+	}
+	revision, tracked := eventRevision(db)
+	return nil, revision, tracked
 }
 
 type topicPreload struct {

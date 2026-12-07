@@ -215,7 +215,7 @@ func (s *Service) renew(ctx context.Context) error {
 	}
 	return errors.Join(result, ctx.Err())
 }
-func nextPage(db storage.DB, prefix []byte, cursor *[]byte, visit func(storage.Getter, []byte, []byte) error) error {
+func nextPage(db storage.DB, prefix []byte, cursor *[]byte, visit func([]byte, []byte) error) error {
 	lower := prefix
 	if len(*cursor) > 0 {
 		lower = *cursor
@@ -229,11 +229,10 @@ func nextPage(db storage.DB, prefix []byte, cursor *[]byte, visit func(storage.G
 		return err
 	}
 	defer iter.Close() //nolint:errcheck
-	view := storage.IteratorGetter(db, iter)
 	valid := iter.First()
 	for count := 0; valid && count < 256; count++ {
 		*cursor = append(append([]byte(nil), iter.Key()...), 0)
-		if err := visit(view, iter.Key(), iter.Value()); err != nil {
+		if err := visit(iter.Key(), iter.Value()); err != nil {
 			return err
 		}
 		valid = iter.Next()
@@ -252,7 +251,7 @@ func (s *Service) Maintain(ctx context.Context, now time.Time) error {
 		return nil
 	}
 	var mutations []*deliverypb.SubscriptionMutation
-	err := nextPage(s.DB, raft.SubscriptionPrefix, &s.cursor, func(_ storage.Getter, _, data []byte) error {
+	err := nextPage(s.DB, raft.SubscriptionPrefix, &s.cursor, func(_, data []byte) error {
 		record := new(deliverypb.SubscriptionRecord)
 		if err := proto.Unmarshal(data, record); err != nil {
 			return err
@@ -290,11 +289,11 @@ func (s *Service) Maintain(ctx context.Context, now time.Time) error {
 		return err
 	}
 	var keys [][]byte
-	err = nextPage(s.DB, nil, &s.cleanupCursor, func(view storage.Getter, key, data []byte) error {
+	err = nextPage(s.DB, nil, &s.cleanupCursor, func(key, data []byte) error {
 		if len(key) != utils.EventKeySize {
 			return nil
 		}
-		receipt, err := repository.CurrentEventReceipt(view, key, data)
+		_, receipt, err := repository.SplitStoredEvent(data)
 		if err != nil || len(receipt) == 0 {
 			return err
 		}
@@ -306,7 +305,7 @@ func (s *Service) Maintain(ctx context.Context, now time.Time) error {
 			if !state.Needs(recipient) {
 				continue
 			}
-			record, err := raft.ReadSubscriptionRecipient(view, recipient)
+			record, err := raft.ReadSubscriptionRecipient(s.DB, recipient)
 			if err != nil {
 				return err
 			}

@@ -385,6 +385,52 @@ func (s *ShardScanSuite) TestStandaloneRepairSweepVisitsSixteenShardsWithoutAnot
 	s.Require().True(time.Now().Before(cursor.shards.repairAt))
 }
 
+type repairIteratorCounter struct {
+	*storage.Pebble
+	opened int
+}
+
+func (db *repairIteratorCounter) NewIter(opts *storage.IterOptions) (storage.Iterator, error) {
+	db.opened++
+	return db.Pebble.NewIter(opts)
+}
+
+func (s *ShardScanSuite) TestStandaloneRepairSkipsKnownEmptyShardUntilWrite() {
+	d, _ := newPipelineTest(&s.Suite)
+	d.hub.EnableStandaloneShardScans()
+	d.hub.Register("worker", "orders", "workers", make(chan *pb.QueueMessage, 4))
+	d.RepairScanInterval, d.RepairScanWorkBudget, d.Limits.WorkTime = time.Hour, time.Second, time.Second
+	db := &repairIteratorCounter{Pebble: d.db.(*storage.Pebble)}
+	d.db = db
+	scanner := d.newDiscoveryScanner()
+	now := time.Now()
+	first := putShardBudgetPayload(&s.Suite, d, "orders", 1, 1, 32, now.Add(-time.Second))
+	chunk, cursor := scanner.collectTopic("orders", now.UnixMilli(), nil)
+	defer cursor.close()
+	s.Require().Len(chunk.items, 1)
+
+	batch := db.NewBatch()
+	s.Require().NoError(batch.Delete(first))
+	s.Require().NoError(batch.Commit(storage.Sync))
+	s.Require().NoError(batch.Close())
+	cursor.shards.repairAt = now
+	chunk, cursor = scanner.collectTopic("orders", now.UnixMilli(), cursor)
+	s.Require().Empty(chunk.items)
+	s.Require().True(cursor.shards.state[1].repairEmpty)
+
+	db.opened = 0
+	cursor.shards.repairAt = now
+	chunk, cursor = scanner.collectTopic("orders", now.UnixMilli(), cursor)
+	s.Require().Empty(chunk.items)
+	s.Require().Zero(db.opened, "repair skips unchanged empty ranges")
+
+	late := putShardBudgetPayload(&s.Suite, d, "orders", 1, 2, 32, now.Add(-2*time.Second))
+	cursor.shards.repairAt = now
+	chunk, _ = scanner.collectTopic("orders", now.UnixMilli(), cursor)
+	s.Require().Len(chunk.items, 1)
+	s.Require().Equal(late, chunk.items[0].Key)
+}
+
 func (s *ShardScanSuite) TestStandaloneRepairNotificationsWakeIdleDiscovery() {
 	for _, reason := range []string{"publish", "timeout"} {
 		s.Run(reason, func() {
@@ -1147,11 +1193,6 @@ func (s *ShardScanSuite) TestScanProgressWhenStartupExceedsBudget() {
 						s.Require().Equal(key, chunk.items[0].Key, "successive scans must visit successive keys")
 						if i < len(keys)-1 {
 							s.Require().NotEmpty(d.cursors[cursor].after)
-						}
-					}
-					if maintenance {
-						for range keys {
-							s.Require().Empty(collect().items, "receipt overrides are metadata, not delivery candidates")
 						}
 					}
 					s.Require().Empty(d.cursors[cursor].after, "reaching the end resets the cyclic cursor")
