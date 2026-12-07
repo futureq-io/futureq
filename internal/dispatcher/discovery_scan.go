@@ -2,6 +2,7 @@ package dispatcher
 
 import (
 	"bytes"
+	"sort"
 	"strings"
 	"time"
 
@@ -97,6 +98,8 @@ type dueScanWork struct {
 	payloadDeferred bool
 	failed          bool
 	emptyRange      bool
+	trackRepair     bool
+	repairBucket    uint64
 }
 
 func (s *discoveryScanner) dueScanFull(chunk *deliveryChunk, work *dueScanWork) bool {
@@ -160,6 +163,9 @@ func (s *discoveryScanner) collectDueRange(topic string, view InterestView, curs
 	valid := iter.First()
 	empty := !valid
 	work.emptyRange = empty
+	if valid && work.trackRepair {
+		_, work.repairBucket, _, _ = utils.ParseEventKey(iter.Key())
+	}
 	for valid {
 		// Iterator setup may consume the entire time budget. Examine one key
 		// before yielding on time so repeated scans can advance the cursor.
@@ -586,9 +592,20 @@ func (s *discoveryScanner) collectStandaloneDue(topic string, hash, last uint64,
 	}
 	if scan.repairAt.IsZero() {
 		scan.repairAt = work.started.Add(s.repairScanInterval)
-	} else if scan.repairNext == 0 && !work.started.Before(scan.repairAt) {
-		scan.repairNext = first
-		scan.repairSweepStarted = work.started
+	} else if len(scan.repairPending) == 0 && !work.started.Before(scan.repairAt) {
+		for slot, state := range scan.state {
+			if len(state.forward.after) != 0 && (!tracked || !state.repairEmpty || scanSlotRevision(revision, shards, slot) != state.repairRevision) {
+				scan.repairPending = append(scan.repairPending, slot)
+			}
+		}
+		sort.Slice(scan.repairPending, func(i, j int) bool {
+			a, b := scan.repairPending[i], scan.repairPending[j]
+			first, second := scan.state[a].repairBucket, scan.state[b].repairBucket
+			return first > second || (first == second && a > b)
+		})
+		if len(scan.repairPending) != 0 {
+			scan.repairSweepStarted = work.started
+		}
 		scan.repairAt = work.started.Add(s.repairScanInterval)
 	}
 	if s.repairSlot != 0 {
@@ -631,7 +648,12 @@ func (s *discoveryScanner) collectStandaloneForward(topic string, hash, last uin
 			lower, upper, end := dueShardBounds(hash, last, slot)
 			before := state.forward.after
 			examined := work.examined
+			work.trackRepair = len(before) == 0
 			empty := s.collectDueRange(topic, view, &state.forward, lower, upper, chunk, work, true)
+			if work.trackRepair && len(state.forward.after) != 0 {
+				state.repairBucket = work.repairBucket
+			}
+			work.trackRepair = false
 			if examined == work.examined {
 				work.examined++ // charge the iterator seek even for an empty shard
 			}
@@ -664,7 +686,7 @@ func (s *discoveryScanner) collectStandaloneForward(topic string, hash, last uin
 
 func (s *discoveryScanner) collectStandaloneRepair(topic string, hash, last uint64, view InterestView, scan *shardedDueScan, revision uint64, shards *storage.TopicRevisionSnapshot, tracked bool, chunk *deliveryChunk, forwardWork *dueScanWork) {
 	available := s.limits.Candidates - len(chunk.items)
-	if available <= 0 || (scan.repairNext == 0 && scan.repairTargetSlot == 0) {
+	if available <= 0 || (len(scan.repairPending) == 0 && scan.repairTargetSlot == 0) {
 		return
 	}
 	work := dueScanWork{started: time.Now(), commandSize: forwardWork.commandSize}
@@ -693,8 +715,9 @@ func (s *discoveryScanner) collectStandaloneRepair(topic string, hash, last uint
 		}
 	}
 
-	for scan.repairNext != 0 && !repair.dueScanFull(chunk, &work) {
-		slot := scan.repairNext
+	for len(scan.repairPending) != 0 && !repair.dueScanFull(chunk, &work) {
+		lastPending := len(scan.repairPending) - 1
+		slot := scan.repairPending[lastPending]
 		state := scan.state[slot]
 		slotRevision := scanSlotRevision(revision, shards, slot)
 		if len(state.forward.after) != 0 && (!tracked || !state.repairEmpty || slotRevision != state.repairRevision) {
@@ -704,6 +727,7 @@ func (s *discoveryScanner) collectStandaloneRepair(topic string, hash, last uint
 			// range behind the forward cursor empty at this revision.
 			fullRange := len(before.after) == 0 && len(before.upper) == 0 && bytes.Compare(dueEnd, state.forward.after) >= 0
 			work.emptyRange = false
+			work.trackRepair = fullRange
 			if state.cursor.upper == nil {
 				state.cursor.upper = state.forward.after
 			}
@@ -713,21 +737,23 @@ func (s *discoveryScanner) collectStandaloneRepair(topic string, hash, last uint
 				state.cursor = before
 			} else if tracked && fullRange && work.emptyRange {
 				state.repairEmpty, state.repairRevision = true, slotRevision
+			} else if fullRange && !work.emptyRange {
+				state.repairBucket = work.repairBucket
 			}
 			if work.examined == examined {
 				work.examined++ // charge the seek, including an empty range
 			}
 			scan.state[slot] = state
 		}
-		scan.repairNext = max(0, scan.shards.next(slot+1))
+		scan.repairPending = scan.repairPending[:lastPending]
 		if work.failed {
 			break
 		}
 	}
-	if scan.repairNext == 0 {
+	if len(scan.repairPending) == 0 {
 		scan.repairSweepStarted = time.Time{}
 	}
-	s.repairContinues = !work.failed && work.examined != 0 && (scan.repairNext != 0 || scan.repairTargetSlot != 0)
+	s.repairContinues = !work.failed && work.examined != 0 && (len(scan.repairPending) != 0 || scan.repairTargetSlot != 0)
 }
 
 // nextLiveShard finds the current slot's earliest future bucket or skips to

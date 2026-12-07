@@ -700,6 +700,7 @@ type discoveryJob struct {
 	shardLane              int
 	shards                 *shardScanRange
 	examined, bytes        int
+	scanSlots              int
 	source                 storage.IteratorSource
 	now                    int64
 	probeLayouts           bool
@@ -743,9 +744,10 @@ type discoveryResult struct {
 }
 
 type discoveryPassState struct {
-	remaining       int
-	admitted        bool
-	repairContinues bool
+	owner     *topicPreload
+	remaining int
+	dueSlots  int
+	exclusive bool
 }
 
 type deliveryJob struct {
@@ -864,31 +866,14 @@ func (d *Dispatcher) admitChunk(p *topicPreload, chunk deliveryChunk, assigned m
 func (d *Dispatcher) runPipeline(parent context.Context) {
 	ctx, cancel := context.WithCancel(parent)
 	discoveryWorkers := max(1, d.DiscoveryWorkers)
-	shardWorkers := max(1, d.ShardWorkers)
-	scanJobs := make(chan []discoveryJob, discoveryWorkers)
+	shardWorkers := min(utils.MaxVirtualShards, max(1, d.ShardWorkers))
+	scanCapacity := discoveryWorkers * shardWorkers
 	scans := make(chan discoveryResult, discoveryWorkers)
 	jobs := make(chan deliveryJob, d.Limits.Workers)
 	results := make(chan deliveryResult, d.Limits.Workers)
 	renew := make(chan struct{}, 1)
 	renewed := make(chan permitRenewal, 1)
 	var workers sync.WaitGroup
-	for range discoveryWorkers {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case pass := <-scanJobs:
-					if ctx.Err() != nil {
-						return
-					}
-					d.runDiscoveryPass(ctx, pass, scans)
-				}
-			}
-		}()
-	}
 	for range d.Limits.Workers {
 		workers.Add(1)
 		go func() {
@@ -1011,6 +996,7 @@ func (d *Dispatcher) runPipeline(parent context.Context) {
 	var maintenance *deliveryChunk
 	var maintenanceOwner *topicPreload
 	reservedFuture, reservedDue := 0, 0
+	var scanYield, scanWaiting string
 	// Each topic can retain or reserve at most one batch across all its shard
 	// scans. Capacity for the delivery and discovery pools preserves admission
 	// for another topic when a worker is idle.
@@ -1076,7 +1062,16 @@ func (d *Dispatcher) runPipeline(parent context.Context) {
 			return
 		}
 		start := rotation % len(topics)
-		for offset := 0; offset < len(topics) && (len(busy) < d.Limits.Workers || len(scanning) < discoveryWorkers); offset++ {
+		if scanYield == "" && scanWaiting != "" {
+			for i, topic := range topics {
+				if topic == scanWaiting {
+					start = i
+					break
+				}
+			}
+			scanWaiting = ""
+		}
+		for offset := 0; offset < len(topics) && (len(busy) < d.Limits.Workers || scanActive < scanCapacity); offset++ {
 			topic := topics[(start+offset)%len(topics)]
 			var p *topicPreload
 			var view InterestView
@@ -1138,7 +1133,9 @@ func (d *Dispatcher) runPipeline(parent context.Context) {
 			}
 			// Do not repeatedly discover a full queue's rejected batch on each result.
 			// Its bounded retry deadline and independent cyclic cursor guarantee repair.
-			if scanning[topic].remaining != 0 || len(scanning) >= discoveryWorkers || now.Before(retryAfter[topic]) {
+			active := scanning[topic]
+			if scanActive >= scanCapacity || now.Before(retryAfter[topic]) || topic == scanYield ||
+				(active.remaining > 0 && (active.owner != p || active.exclusive || active.remaining == len(p.shardScans))) {
 				continue
 			}
 			if now.Before(nextScan[topic]) && (!p.repairWatch || len(assigned[topic]) != 0 || !d.hub.hasRepair(utils.TopicHash(topic), nil)) {
@@ -1147,14 +1144,40 @@ func (d *Dispatcher) runPipeline(parent context.Context) {
 			if topic == maintenanceTopic && (maintenance != nil || busy[topic] != nil) {
 				continue
 			}
+			dueSlots := min(max(0, d.Limits.Candidates-p.readyCount-active.dueSlots), dueCapacity-d.readyCount-reservedDue)
+			futureSlots := 0
+			if topic != maintenanceTopic && d.PreloadLookahead > 0 {
+				futureSlots = min(d.Limits.Candidates, max(0, d.PreloadMaxMessages-d.preloadCount-reservedFuture))
+			}
+			if dueSlots <= 0 && futureSlots <= 0 {
+				continue
+			}
+			if active.remaining == 0 && len(scanning) >= discoveryWorkers {
+				if scanYield == "" {
+					// A topic with independent lanes could stay active forever.
+					// Let one topic drain its scans to give the waiting topic a turn.
+					for name, state := range scanning {
+						current := scanning[scanYield].remaining
+						if scanYield == "" || state.remaining < current || (state.remaining == current && name < scanYield) {
+							scanYield, scanWaiting = name, topic
+						}
+					}
+				}
+				continue
+			}
 			// A busy topic may prefetch one batch, never the entire shared
 			// allowance. Already retained entries consume its topic credit.
 			var revision uint64
 			var tracksRevisions bool
 			if topic != maintenanceTopic {
-				// No scans for this topic are running, so the next pass
-				// can reuse its revision snapshot.
-				revision, tracksRevisions = cacheRevision(d.db, p.revisionWatch, p.shardRevisions)
+				revision, tracksRevisions = cacheRevision(d.db, p.revisionWatch, nil)
+				if p.shardRevisions != nil && p.shardRevisions.Version != revision {
+					if active.remaining != 0 {
+						// In-flight jobs still read the preceding snapshot.
+						p.shardRevisions = new(storage.TopicRevisionSnapshot)
+					}
+					revision, tracksRevisions = cacheRevision(d.db, p.revisionWatch, p.shardRevisions)
+				}
 				if p.revision != revision {
 					p.revision = revision
 					p.futureScanAfter, p.futureScanIdle = time.Time{}, 0
@@ -1163,10 +1186,8 @@ func (d *Dispatcher) runPipeline(parent context.Context) {
 					}
 				}
 			}
-			dueSlots := min(max(0, d.Limits.Candidates-p.readyCount), dueCapacity-d.readyCount-reservedDue)
-			futureSlots := 0
-			if topic != maintenanceTopic && d.PreloadLookahead > 0 && !now.Before(p.futureScanAfter) {
-				futureSlots = min(d.Limits.Candidates, max(0, d.PreloadMaxMessages-d.preloadCount-reservedFuture))
+			if now.Before(p.futureScanAfter) {
+				futureSlots = 0
 			}
 			if dueSlots <= 0 && futureSlots <= 0 {
 				continue
@@ -1176,16 +1197,35 @@ func (d *Dispatcher) runPipeline(parent context.Context) {
 				cursor: scanCursor{epoch: p.epoch, assignmentEpoch: p.assignmentEpoch}, futureSlots: futureSlots, dueSlots: dueSlots, tracksRevision: tracksRevisions}
 			var pass []discoveryJob
 			probeNeeded := len(p.shardScans) == 0 || (job.shardRevisions == nil && (!tracksRevisions || p.layoutRevision != revision))
-			if p.sharded && probeNeeded && !now.Before(p.layoutProbeAt) &&
+			if p.sharded && probeNeeded && tracksRevisions && active.remaining != 0 && !now.Before(p.layoutProbeAt) && !p.dueBeforeRefresh {
+				continue // leave a window for a pending layout probe
+			}
+			if p.sharded && probeNeeded && active.remaining == 0 && !now.Before(p.layoutProbeAt) &&
 				(!p.dueBeforeRefresh || job.knownLanesIdle(utils.CalculateBucket(now.UnixMilli(), d.TimeBucket))) {
 				job.probeLayouts = true
 				job.dueSlots, job.futureSlots = 0, 0
 				pass = []discoveryJob{job}
 			} else if len(p.shardScans) > 0 {
 				if job.shardRevisions != nil {
-					p.planShardScans(view, shardWorkers, p.layouts|job.shardRevisions.WrittenLayouts)
+					layouts := p.layouts | job.shardRevisions.WrittenLayouts
+					if layouts != p.layouts {
+						if active.remaining != 0 {
+							continue // let the old lane ranges finish before replacing them
+						}
+						p.planShardScans(view, shardWorkers, layouts)
+					}
 				}
+				job.scanSlots = scanCapacity - scanActive
+				job.futureSlots = 0
 				pass = d.shardDiscoveryJobs(job, now)
+				if job.scanSlots > len(pass) && futureSlots > 0 {
+					job.scanSlots -= len(pass)
+					job.dueSlots, job.futureSlots = 0, futureSlots
+					for _, task := range pass {
+						p.shardScans[task.shardLane].scanning = true
+					}
+					pass = append(pass, d.shardDiscoveryJobs(job, now)...)
+				}
 			} else if p.sharded {
 				continue // retry the unsuccessful layout probe on a later pass
 			} else {
@@ -1198,9 +1238,15 @@ func (d *Dispatcher) runPipeline(parent context.Context) {
 			if len(pass) == 0 {
 				continue
 			}
-			scanning[topic] = discoveryPassState{remaining: len(pass)}
+			active.owner = p
+			active.remaining += len(pass)
+			active.exclusive = !p.sharded || pass[0].probeLayouts
 			scanActive += len(pass)
 			for _, task := range pass {
+				if task.shards != nil {
+					p.shardScans[task.shardLane].scanning = true
+				}
+				active.dueSlots += task.dueSlots
 				reservedDue += task.dueSlots
 				reservedFuture += task.futureSlots
 				if task.dueSlots > 0 {
@@ -1209,7 +1255,19 @@ func (d *Dispatcher) runPipeline(parent context.Context) {
 					p.dueBeforeRefresh = false
 				}
 			}
-			scanJobs <- pass
+			scanning[topic] = active
+			// Due jobs publish their results independently. Future jobs get a
+			// separate snapshot and admission budget, and never hold up a due result.
+			split := 0
+			for split < len(pass) && pass[split].dueSlots > 0 {
+				split++
+			}
+			if split == 0 || split == len(pass) {
+				workers.Go(func() { d.runDiscoveryPass(ctx, pass, scans) })
+			} else {
+				workers.Go(func() { d.runDiscoveryPass(ctx, pass[:split], scans) })
+				workers.Go(func() { d.runDiscoveryPass(ctx, pass[split:], scans) })
+			}
 			rotation = (start + offset + 1) % len(topics)
 		}
 		d.observePreload()
@@ -1285,12 +1343,17 @@ func (d *Dispatcher) runPipeline(parent context.Context) {
 			scanActive--
 			pass := scanning[job.topic]
 			pass.remaining--
+			pass.dueSlots -= job.dueSlots
 			current := d.preloads[job.topic]
 			if job.topic == maintenanceTopic {
 				current = maintenanceOwner
 			}
 			admitted := 0
+			planned := false
 			if current == job.owner {
+				if job.shards != nil {
+					current.shardScans[job.shardLane].scanning = false
+				}
 				if job.probeLayouts {
 					current.layoutProbeAt = time.Now().Add(d.interval)
 					if result.layoutsFound {
@@ -1298,7 +1361,7 @@ func (d *Dispatcher) runPipeline(parent context.Context) {
 						if view.Active && view.Epoch == current.epoch && view.assignmentEpoch == current.assignmentEpoch {
 							current.layoutRevision = job.revision
 							current.planShardScans(view, shardWorkers, result.layouts)
-							pass.admitted = true // schedule the planned scans immediately
+							planned = true
 						}
 					}
 					current.dueBeforeRefresh = len(current.shardScans) > 0
@@ -1321,6 +1384,9 @@ func (d *Dispatcher) runPipeline(parent context.Context) {
 						revision, _ := cacheRevision(d.db, current.revisionWatch, nil)
 						backoff := job.tracksRevision && d.PreloadScanIdleMaxInterval > 0 && job.revision == revision && result.futureExhausted && len(result.future) == 0
 						d.recordFutureScan(current, result, backoff)
+						if job.shards != nil && !backoff && len(result.future) == 0 {
+							current.shardScans[job.shardLane].futureScanAt = time.Now().Add(d.interval)
+						}
 					}
 					if !time.Now().Before(retryAfter[job.topic]) {
 						admitted += d.admitChunk(current, result.chunk, assigned[job.topic])
@@ -1338,18 +1404,27 @@ func (d *Dispatcher) runPipeline(parent context.Context) {
 						}
 					}
 				}
+				if job.shards != nil && job.dueSlots > 0 {
+					lane := &current.shardScans[job.shardLane]
+					lane.dueScanAt = time.Time{}
+					if admitted == 0 && !result.repairContinues {
+						lane.dueScanAt = time.Now().Add(d.interval)
+					}
+				}
 			}
-			// Every range wraps; rejected/duplicate results never certify completion.
-			pass.admitted = pass.admitted || admitted > 0
-			pass.repairContinues = pass.repairContinues || (current == job.owner && current.repairGeneration == job.repairGeneration && result.repairContinues)
 			if pass.remaining == 0 {
 				delete(scanning, job.topic)
-				nextScan[job.topic] = time.Time{}
-				if !pass.admitted && !pass.repairContinues {
-					nextScan[job.topic] = time.Now().Add(d.interval)
+				if scanYield == job.topic {
+					scanYield = ""
 				}
 			} else {
 				scanning[job.topic] = pass
+			}
+			if job.shards == nil {
+				nextScan[job.topic] = time.Time{}
+				if !planned && admitted == 0 && !result.repairContinues {
+					nextScan[job.topic] = time.Now().Add(d.interval)
+				}
 			}
 		}
 		schedule()
@@ -1362,6 +1437,9 @@ func (d *Dispatcher) shardDiscoveryJobs(base discoveryJob, now time.Time) []disc
 	p := base.owner
 	lanes := p.shardScans
 	parallel := min(len(lanes), max(base.dueSlots, base.futureSlots), d.Limits.Examined, d.Limits.Bytes)
+	if base.scanSlots > 0 {
+		parallel = min(parallel, base.scanSlots)
+	}
 	if parallel <= 0 {
 		return nil
 	}
@@ -1376,26 +1454,71 @@ func (d *Dispatcher) shardDiscoveryJobs(base discoveryJob, now time.Time) []disc
 	checkRepair := p.repairWatch && len(base.assigned) == 0
 	if checkRepair {
 		hash = utils.TopicHash(base.topic)
+		checkRepair = d.hub.hasRepair(hash, nil)
 	}
 	dueReady := func(lane *shardScanState) bool {
-		return !base.laneIdle(lane, dueBucket) || (checkRepair && d.hub.hasRepair(hash, lane.rangeKeys.slots))
+		repair := checkRepair && d.hub.hasRepair(hash, lane.rangeKeys.slots)
+		return repair || (!now.Before(lane.dueScanAt) && !base.laneIdle(lane, dueBucket))
 	}
 	lead := -1
 	if base.dueSlots > 0 {
+		var oldest repairRange
+		oldestSlot := 0
+		oldestBucket := noDueBucket
 		for offset := range lanes {
 			index := (p.nextDueShardScan + offset) % len(lanes)
 			lane := &lanes[index]
-			if dueReady(lane) {
-				lead = index
-				future := base.futureSlots > 0 && !now.Before(lane.futureScanAt)
-				selected[0] = selectedLane{index: index, due: true, future: future}
-				n, dueLanes = 1, 1
-				if future {
-					futureLanes = 1
-				}
-				p.nextDueShardScan = (index + 1) % len(lanes)
-				break
+			if lane.scanning {
+				continue
 			}
+			ready := dueReady(lane)
+			if lead == -1 && ready {
+				lead = index
+			}
+			if !p.repairWatch {
+				if lead != -1 {
+					break
+				}
+				continue
+			}
+			if !ready || lane.cursor.shards == nil {
+				continue
+			}
+			scan := lane.cursor.shards
+			if n := len(scan.repairPending); n > 0 {
+				due := scan.state[scan.repairPending[n-1]].repairBucket
+				if due < oldestBucket {
+					lead, oldestBucket, oldestSlot = index, due, 0
+				}
+			}
+			if scan.repairTargetSlot != 0 {
+				after := scan.repairTarget.after
+				if len(after) > utils.EventKeySize {
+					after = after[:utils.EventKeySize]
+				}
+				_, due, _, err := utils.ParseEventKey(after)
+				if err == nil && due < oldestBucket {
+					lead, oldestBucket, oldestSlot = index, due, 0
+				}
+			} else if checkRepair {
+				pending, slot := d.hub.oldestRepair(hash, lane.rangeKeys.slots, scan.repairSweepStarted, false)
+				if slot == 0 {
+					continue
+				}
+				_, due, _, _ := utils.ParseEventKey(pending.first[:])
+				if due <= dueBucket && (due < oldestBucket || (due == oldestBucket && oldestSlot != 0 && repairBefore(pending, slot, oldest, oldestSlot))) {
+					lead, oldestBucket, oldestSlot, oldest = index, due, slot, pending
+				}
+			}
+		}
+		if lead >= 0 {
+			future := base.futureSlots > 0 && !now.Before(lanes[lead].futureScanAt)
+			selected[0] = selectedLane{index: lead, due: true, future: future}
+			n, dueLanes = 1, 1
+			if future {
+				futureLanes = 1
+			}
+			p.nextDueShardScan = (lead + 1) % len(lanes)
 		}
 	}
 	start := p.nextShardScan
@@ -1406,6 +1529,9 @@ func (d *Dispatcher) shardDiscoveryJobs(base discoveryJob, now time.Time) []disc
 			continue
 		}
 		lane := &lanes[index]
+		if lane.scanning {
+			continue
+		}
 		due := dueLanes < base.dueSlots && dueReady(lane)
 		futureReady := futureLanes < base.futureSlots && !now.Before(lane.futureScanAt)
 		if !due && !futureReady {
@@ -1422,7 +1548,7 @@ func (d *Dispatcher) shardDiscoveryJobs(base discoveryJob, now time.Time) []disc
 	}
 	jobs := make([]discoveryJob, 0, n)
 	dueIndex, futureIndex := 0, 0
-	for index, slot := range selected[:n] {
+	for _, slot := range selected[:n] {
 		lane := &lanes[slot.index]
 		job := base
 		job.shardLane, job.shards = slot.index, &lane.rangeKeys
@@ -1435,8 +1561,9 @@ func (d *Dispatcher) shardDiscoveryJobs(base discoveryJob, now time.Time) []disc
 			job.futureSlots = splitScanBudget(base.futureSlots, futureIndex, futureLanes)
 			futureIndex++
 		}
-		job.examined = splitScanBudget(d.Limits.Examined, index, n)
-		job.bytes = splitScanBudget(d.Limits.Bytes, index, n)
+		// Older scans can still be running in other lanes.
+		job.examined = max(1, splitScanBudget(d.Limits.Examined, slot.index, len(lanes)))
+		job.bytes = max(1, splitScanBudget(d.Limits.Bytes, slot.index, len(lanes)))
 		if lane.generation == p.repairGeneration && lane.cursor.epoch == p.epoch {
 			job.cursor = lane.cursor
 		} else if prior := lane.cursor.shards; prior != nil {
@@ -1450,14 +1577,21 @@ func (d *Dispatcher) shardDiscoveryJobs(base discoveryJob, now time.Time) []disc
 	return jobs
 }
 
-// One discovery worker owns the topic pass. Its shard scans report separately
-// and close their iterators before the shared snapshot is released.
+// Each scan reports independently. Jobs started together may share a snapshot,
+// which stays open until the last iterator in that group has closed.
 func (d *Dispatcher) runDiscoveryPass(ctx context.Context, jobs []discoveryJob, results chan<- discoveryResult) {
+	payloadLimit := d.Limits.Bytes
+	if jobs[0].shards != nil {
+		payloadLimit = 0
+		for _, job := range jobs {
+			payloadLimit += job.bytes
+		}
+	}
 	// Take at most one notification per lane before opening the snapshot.
 	// Writes committed while this pass runs stay queued for a fresh view.
 	if jobs[0].owner.repairWatch && ctx.Err() == nil {
 		hash := utils.TopicHash(jobs[0].topic)
-		repairBudget := &scanPayloadBudget{limit: int64(max(1, d.Limits.Bytes/2))}
+		repairBudget := &scanPayloadBudget{limit: int64(max(1, payloadLimit/2))}
 		repairBudget.remaining.Store(repairBudget.limit)
 		for i := range jobs {
 			job := &jobs[i]
@@ -1495,7 +1629,7 @@ func (d *Dispatcher) runDiscoveryPass(ctx context.Context, jobs []discoveryJob, 
 	if len(jobs) > 1 {
 		now = time.Now().UnixMilli()
 	}
-	budget := &scanPayloadBudget{limit: int64(d.Limits.Bytes)}
+	budget := &scanPayloadBudget{limit: int64(payloadLimit)}
 	budget.remaining.Store(budget.limit)
 	lead := scanPayloadAdmission{budget: budget, ctx: ctx}
 	follower := lead

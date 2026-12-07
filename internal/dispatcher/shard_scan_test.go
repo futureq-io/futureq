@@ -146,6 +146,80 @@ func (s *ShardScanSuite) TestShardScanConcurrencyMultipliesAndWaitingTopicsGetAT
 	s.Require().Same(waitingScans[0], waitingScans[1])
 }
 
+type blockedPreloadDB struct {
+	*storage.Pebble
+	ctx     context.Context
+	started chan struct{}
+	once    sync.Once
+}
+
+func (db *blockedPreloadDB) NewIter(opts *storage.IterOptions) (storage.Iterator, error) {
+	return db.open(db.Pebble, opts)
+}
+
+func (db *blockedPreloadDB) NewIteratorSnapshot() storage.IteratorSnapshot {
+	return &blockedPreloadSnapshot{IteratorSnapshot: db.Pebble.NewIteratorSnapshot(), db: db}
+}
+
+func (db *blockedPreloadDB) open(source storage.IteratorSource, opts *storage.IterOptions) (storage.Iterator, error) {
+	// In the lane with legacy keys, only future preload starts at a
+	// complete unsharded key. Due scans use a prefix or a resume bound.
+	if len(opts.LowerBound) == utils.EventKeySize && utils.EventShardSlot(opts.LowerBound) == 0 {
+		db.once.Do(func() { close(db.started) })
+		<-db.ctx.Done()
+		return nil, db.ctx.Err()
+	}
+	return source.NewIter(opts)
+}
+
+type blockedPreloadSnapshot struct {
+	storage.IteratorSnapshot
+	db *blockedPreloadDB
+}
+
+func (s *blockedPreloadSnapshot) NewIter(opts *storage.IterOptions) (storage.Iterator, error) {
+	return s.db.open(s.IteratorSnapshot, opts)
+}
+
+func (s *ShardScanSuite) TestDueLaneContinuesWhileAnotherLanePreloads() {
+	d, _ := newPipelineTest(&s.Suite)
+	d.DiscoveryWorkers, d.ShardWorkers = 1, 2
+	d.MaintenanceRecipients = nil
+	d.PreloadLookahead = time.Minute
+	d.PreloadMaxMessages = 16
+	d.hub.SetLocalReplica(1)
+	d.hub.SetGroupMembership(func(string, string) []metadata.ConsumerMember {
+		return []metadata.ConsumerMember{{ID: "local", NodeID: 1}}
+	})
+	const topic = "orders"
+	ch := make(chan *pb.QueueMessage, 4)
+	d.hub.Register("local", topic, "workers", ch)
+	now := time.Now()
+	putShardBudgetPayload(&s.Suite, d, topic, 2, 1, 32, now.Add(time.Second*30))
+	putShardBudgetPayload(&s.Suite, d, topic, 3, 2, 32, now.Add(time.Second*30))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	db := &blockedPreloadDB{Pebble: d.db.(*storage.Pebble), ctx: ctx, started: make(chan struct{})}
+	d.db = db
+	done := make(chan struct{})
+	go func() { defer close(done); d.Run(ctx) }()
+	s.T().Cleanup(func() { cancel(); <-done })
+	select {
+	case <-db.started:
+	case <-time.After(3 * time.Second):
+		s.Require().FailNow("the first lane did not start future preload")
+	}
+	for _, id := range []int{3, 4} {
+		key := putShardBudgetPayload(&s.Suite, d, topic, 3, id, 32, now.Add(-time.Second))
+		select {
+		case msg := <-ch:
+			s.Require().Equal(key, msg.DeliveryTag)
+		case <-time.After(3 * time.Second):
+			s.Require().FailNow("the other lane did not complete a new due scan during preload")
+		}
+	}
+}
+
 func (s *ShardScanSuite) TestShardScanRangesCoverOnlyOwnedShards() {
 	members := []metadata.ConsumerMember{{ID: "remote", NodeID: 1}, {ID: "local", NodeID: 2}}
 	view := InterestView{groups: []localGroup{{
@@ -381,7 +455,7 @@ func (s *ShardScanSuite) TestStandaloneRepairSweepVisitsSixteenShardsWithoutAnot
 		}
 	}
 	s.Require().Equal(late, repaired)
-	s.Require().Zero(cursor.shards.repairNext)
+	s.Require().Empty(cursor.shards.repairPending)
 	s.Require().True(time.Now().Before(cursor.shards.repairAt))
 }
 
@@ -574,6 +648,34 @@ func (s *ShardScanSuite) TestStandaloneRepairCoalescesPendingRangesInOrder() {
 	work, slot = d.hub.takeRepair(hash, slots, time.Time{})
 	s.Require().Equal(3, slot)
 	s.Require().Equal(last, work.first[:])
+}
+
+func (s *ShardScanSuite) TestStandaloneRepairPrioritizesOldestDueBucket() {
+	d, _ := newPipelineTest(&s.Suite)
+	d.hub.EnableStandaloneShardScans()
+	d.hub.Register("worker", "orders", "workers", make(chan *pb.QueueMessage, 4))
+	d.RepairScanInterval, d.RepairScanWorkBudget, d.Limits.WorkTime = time.Hour, time.Second, time.Second
+	d.Limits.Candidates = 2
+	now := time.Now()
+	newer := putShardBudgetPayload(&s.Suite, d, "orders", 2, 1, 32, now.Add(-time.Second))
+	older := putShardBudgetPayload(&s.Suite, d, "orders", 3, 2, 32, now.Add(-time.Minute))
+	scanner := d.newDiscoveryScanner()
+	chunk, cursor := scanner.collectTopic("orders", now.UnixMilli(), nil)
+	defer cursor.close()
+	s.Require().Len(chunk.items, 2)
+
+	cursor.shards.repairAt = now
+	chunk, _ = scanner.collectTopic("orders", now.UnixMilli(), cursor)
+	s.Require().Len(chunk.items, 1)
+	s.Require().Equal(older, chunk.items[0].Key, "the bounded sweep visits the older shard first")
+
+	hash := utils.TopicHash("orders")
+	d.hub.watchRepair(hash)
+	d.hub.NotifyRepair(newer)
+	d.hub.NotifyRepair(older)
+	pending, slot := d.hub.takeRepair(hash, shardSlotRanges{{first: 2, end: 4}}, time.Time{})
+	s.Require().Equal(3, slot, "due time precedes notification order")
+	s.Require().Equal(older, pending.first[:])
 }
 
 func (s *ShardScanSuite) TestShardScansFindDueAndFutureKeysInBothRanges() {

@@ -22,6 +22,8 @@ type shardScanState struct {
 	futureAfter  []byte
 	futureScanAt time.Time
 	futureIdle   time.Duration
+	scanning     bool
+	dueScanAt    time.Time
 }
 
 // Split each layout independently so a mixed backlog cannot put all of the
@@ -149,6 +151,7 @@ type shardDueState struct {
 	peek           bool // the bounded due range was empty; check for live keys
 	repairEmpty    bool
 	repairRevision uint64
+	repairBucket   uint64
 }
 
 // A discovery lane owns this state until its result is returned to the
@@ -163,7 +166,7 @@ type shardedDueScan struct {
 	idleRev            uint64
 	repairAt           time.Time // earliest start of the next standalone sweep
 	repairSweepStarted time.Time
-	repairNext         int // zero when no sweep is in progress
+	repairPending      []int // ordered at the start of a sweep
 	repairTarget       scanCursor
 	repairTargetSlot   int
 	forwardFirst       bool                           // rotate when there is only one available candidate slot
@@ -177,7 +180,7 @@ func (scan *shardedDueScan) idle(last, revision uint64, shards *storage.TopicRev
 	if scan == nil || scan.idleUntil <= last {
 		return false
 	}
-	if scan.repairNext != 0 || scan.repairTargetSlot != 0 || (!scan.repairAt.IsZero() && !time.Now().Before(scan.repairAt)) {
+	if len(scan.repairPending) != 0 || scan.repairTargetSlot != 0 || (!scan.repairAt.IsZero() && !time.Now().Before(scan.repairAt)) {
 		return false
 	}
 	if scan.idleRev == revision {

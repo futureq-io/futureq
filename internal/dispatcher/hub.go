@@ -328,8 +328,12 @@ func (h *Hub) hasRepair(hash uint64, slots shardSlotRanges) bool {
 	return false
 }
 
-// Take the oldest range that was queued before the current sweep (if any).
+// Take the range with the oldest due bucket that was queued before the current sweep.
 func (h *Hub) takeRepair(hash uint64, slots shardSlotRanges, before time.Time) (repairRange, int) {
+	return h.oldestRepair(hash, slots, before, true)
+}
+
+func (h *Hub) oldestRepair(hash uint64, slots shardSlotRanges, before time.Time, take bool) (repairRange, int) {
 	h.repairMu.Lock()
 	defer h.repairMu.Unlock()
 	ranges := h.repairs[hash]
@@ -339,12 +343,26 @@ func (h *Hub) takeRepair(hash uint64, slots shardSlotRanges, before time.Time) (
 		if slots.next(slot) != slot || (!before.IsZero() && pending.queued.After(before)) {
 			continue
 		}
-		if chosen == 0 || pending.queued.Before(oldest.queued) || (pending.queued.Equal(oldest.queued) && slot < chosen) {
+		if chosen == 0 || repairBefore(pending, slot, oldest, chosen) {
 			oldest, chosen = pending, slot
 		}
 	}
-	delete(ranges, chosen)
+	if take {
+		delete(ranges, chosen)
+	}
 	return oldest, chosen
+}
+
+func repairBefore(a repairRange, aSlot int, b repairRange, bSlot int) bool {
+	_, aDue, _, _ := utils.ParseEventKey(a.first[:])
+	_, bDue, _, _ := utils.ParseEventKey(b.first[:])
+	if aDue != bDue {
+		return aDue < bDue
+	}
+	if !a.queued.Equal(b.queued) {
+		return a.queued.Before(b.queued)
+	}
+	return aSlot < bSlot
 }
 
 // WithConsumerRegistry serializes local registration proposals and stale-ID
