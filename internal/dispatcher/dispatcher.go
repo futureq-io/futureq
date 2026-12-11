@@ -860,6 +860,23 @@ func (d *Dispatcher) admitChunk(p *topicPreload, chunk deliveryChunk, assigned m
 	return admitted
 }
 
+func (d *Dispatcher) runInFlightMaintenance(ctx context.Context) {
+	expiry := time.NewTicker(10 * time.Millisecond)
+	defer expiry.Stop()
+	queues := time.NewTicker(100 * time.Millisecond)
+	defer queues.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-expiry.C:
+			d.hub.ExpireInFlight(time.Now())
+		case <-queues.C:
+			d.hub.ObserveQueues()
+		}
+	}
+}
+
 // runPipeline exclusively owns heaps, deduplication, reservations, cursors,
 // rotation and timers. Workers perform ALL storage/quorum work and return only
 // bounded immutable batches/outcomes. Retry recovery is the cyclic due scan.
@@ -874,6 +891,7 @@ func (d *Dispatcher) runPipeline(parent context.Context) {
 	renew := make(chan struct{}, 1)
 	renewed := make(chan permitRenewal, 1)
 	var workers sync.WaitGroup
+	workers.Go(func() { d.runInFlightMaintenance(ctx) })
 	for range d.Limits.Workers {
 		workers.Add(1)
 		go func() {
@@ -1006,7 +1024,6 @@ func (d *Dispatcher) runPipeline(parent context.Context) {
 	permitDuration := d.hub.DeliveryReadPermit()
 	renewBudget := permitDuration / 2
 	var renewAfter time.Time
-	var housekeepAfter time.Time
 	ticker := time.NewTicker(d.interval)
 	defer ticker.Stop()
 	timer := time.NewTimer(time.Hour)
@@ -1015,11 +1032,6 @@ func (d *Dispatcher) runPipeline(parent context.Context) {
 
 	schedule := func() {
 		now := time.Now()
-		if !now.Before(housekeepAfter) {
-			d.hub.ExpireInFlight(now)
-			d.hub.ObserveQueues()
-			housekeepAfter = now.Add(d.interval)
-		}
 		topics := d.hub.ActiveTopics()
 		sort.Strings(topics)
 		live := make(map[string]bool, len(topics))

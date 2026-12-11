@@ -650,3 +650,36 @@ func (s *HubSuite) TestBeginSendGrantsFullAckWindowAfterQueueWait() {
 	h.ExpireInFlight(sendDeadline.Add(time.Nanosecond))
 	s.Require().Empty(h.groupInFlight, "sent attempts must still time out")
 }
+
+func (s *HubSuite) TestBeginSendRejectsExpiredReservationBeforeSweep() {
+	d, _ := newPipelineTest(&s.Suite)
+	h := d.hub
+	ch := make(chan *pb.QueueMessage, 1)
+	h.Register("only", "orders", "workers", ch)
+	key := []byte("key")
+	s.Require().NotEmpty(h.DispatchToTopic("orders", &pb.QueueMessage{}, key))
+	msg := <-ch
+
+	h.inFlightMu.Lock()
+	record := h.deliveryRecords["only"][string(key)]
+	record.expires = time.Now().Add(-time.Second)
+	h.deliveryRecords["only"][string(key)] = record
+	h.inFlightMu.Unlock()
+
+	s.Require().False(h.BeginSend("only", msg))
+	s.Require().True(h.HasInFlightForConsumer("only", key), "the sweep has not released the reservation")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.runInFlightMaintenance(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	s.Require().Eventually(func() bool {
+		return !h.HasInFlightForConsumer("only", key)
+	}, time.Second, time.Millisecond)
+}
