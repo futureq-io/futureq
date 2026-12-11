@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -121,9 +122,9 @@ func (s *EventRepositorySuite) TestStoreWithBatch_UsesSuppliedID() {
 	}
 
 	b := s.db.NewBatch()
-	key1, err := repo.StoreWithBatch(b, 7, msg)
+	key1, err := repo.StoreWithBatch(b, 7, msg, nil, 1)
 	require.NoError(err)
-	key2, err := repo.StoreWithBatch(b, 8, msg)
+	key2, err := repo.StoreWithBatch(b, 8, msg, nil, 1)
 	require.NoError(err)
 	require.NoError(b.Commit(storage.Sync))
 	require.NoError(b.Close())
@@ -151,7 +152,7 @@ func (s *EventRepositorySuite) TestStoreWithBatch_KeyLayout() {
 	}
 
 	b := s.db.NewBatch()
-	key, err := repo.StoreWithBatch(b, 1, msg)
+	key, err := repo.StoreWithBatch(b, 1, msg, nil, 64)
 	require.NoError(err)
 	require.NoError(b.Commit(storage.Sync))
 	require.NoError(b.Close())
@@ -160,6 +161,22 @@ func (s *EventRepositorySuite) TestStoreWithBatch_KeyLayout() {
 	require.NoError(err)
 	require.Equal(utils.TopicHash("payments"), th)
 	require.Equal(uint64(19), bucket)
+	require.Equal(64, utils.SlotShardCount(utils.EventShardSlot(key)))
+}
+
+func (s *EventRepositorySuite) TestStoredEventSizeChecksIntBoundary() {
+	require := s.Require()
+	// A one-byte receipt has a one-byte length prefix.
+	maxMessage := math.MaxInt - len(storedReceiptTag) - 2
+	size, err := storedEventSize(maxMessage, 1)
+	require.NoError(err)
+	require.Equal(math.MaxInt, size)
+	_, err = storedEventSize(maxMessage+1, 1)
+	require.Error(err)
+	_, err = storedEventSize(0, math.MaxInt)
+	require.Error(err)
+	_, err = storedEventSize(math.MaxInt, math.MaxInt)
+	require.Error(err)
 }
 
 func (s *EventRepositorySuite) TestStoreWithBatch_StoredValueIsMarshalledMessage() {
@@ -175,7 +192,8 @@ func (s *EventRepositorySuite) TestStoreWithBatch_StoredValueIsMarshalledMessage
 	}
 
 	b := s.db.NewBatch()
-	key, err := repo.StoreWithBatch(b, 1, msg)
+	receipt := []byte("receipt")
+	key, err := repo.StoreWithBatch(b, 1, msg, receipt, 1)
 	require.NoError(err)
 	require.NoError(b.Commit(storage.Sync))
 	require.NoError(b.Close())
@@ -183,6 +201,13 @@ func (s *EventRepositorySuite) TestStoreWithBatch_StoredValueIsMarshalledMessage
 	val, closer, err := s.db.Get(key)
 	require.NoError(err)
 	defer closer.Close()
+
+	body, storedReceipt, err := SplitStoredEvent(val)
+	require.NoError(err)
+	require.Equal(receipt, storedReceipt)
+	expected, err := proto.Marshal(msg)
+	require.NoError(err)
+	require.Equal(expected, body)
 
 	var decoded storagepb.StoredMessage
 	require.NoError(proto.Unmarshal(val, &decoded))
@@ -204,7 +229,7 @@ func (s *EventRepositorySuite) TestStoreWithBatch_IndexesAreStored() {
 	}
 
 	b := s.db.NewBatch()
-	key, err := repo.StoreWithBatch(b, 1, msg)
+	key, err := repo.StoreWithBatch(b, 1, msg, nil, 1)
 	require.NoError(err)
 	require.NoError(b.Commit(storage.Sync))
 	require.NoError(b.Close())
@@ -288,7 +313,7 @@ func (s *EventRepositorySuite) TestDeleteWithBatch_RemovesKey() {
 	key, err := repo.StoreWithBatch(b1, 1, &storagepb.StoredMessage{
 		Topic:            "del-topic",
 		EnqueuedAtUnixMs: 5000,
-	})
+	}, nil, 1)
 	require.NoError(err)
 	require.NoError(b1.Commit(storage.Sync))
 	require.NoError(b1.Close())

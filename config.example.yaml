@@ -68,7 +68,7 @@ cluster:
 
 storage:
   engine: pebble
-  # Virtual delivery shards for clustered publishes.
+  # Virtual delivery shards for new publishes in both modes.
   virtualShards: 256 # A power of two from 1 through 65536
   pebble:
     # memory uses a virtual filesystem and discards data on exit.
@@ -106,8 +106,10 @@ delivery:
   consumerQueueSize: 1024 # 1..65536 messages per consumer sender queue
   timeBucket: 1ms
   dispatchPollInterval: 5ms
+  repairScanInterval: 5ms # Minimum time between the starts of standalone repair sweeps
+  repairScanWorkBudget: 1ms # Standalone repair work per shard-scan lane and discovery pass
   preloadLookahead: 0s # future caching is opt-in; try 100ms after workload evaluation
-  preloadMaxMessages: 512 # global full-message future-cache cap; 0 disables future caching
+  preloadMaxMessages: 512 # message limit for future preload and the event cache; 0 disables both
   inFlightTimeout: 5s
   retryOwnerLease: 15s # Raft retry ownership, at least 3x publish.proposalTimeout
   retryOwnerMaxClockSkew: 2s # Maximum clock difference between brokers, added to the recovery grace period
@@ -115,9 +117,6 @@ delivery:
   deleteBatchInterval: 500ms
   deleteWorkers: 16 # 1..256 concurrent ACK/delete flushes in Raft mode; standalone stays serial
   ackQueueCapacity: 8192 # 1..1048576 unique pending recipient ACKs per broker, including proposals in progress
-  receiptCache:
-    maxBytes: 64MiB # Per broker in standalone mode or per Raft replica. Use 0B to disable.
-    maxEntries: 524288 # Power of two. Slot table memory is additional.
   consumerRemovalWorkers: 1 # 1..16 concurrent Raft consumer membership removals
   ttlSweepInterval: 1m0s
   # Each topic gets one bounded chunk at a time, with cyclic cursor wrap.

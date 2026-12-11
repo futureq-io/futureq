@@ -383,7 +383,7 @@ func (s *HubSuite) TestStandaloneEpochDoesNotIgnoreCorruptReceipts() {
 	key := putPipelineEvent(&s.Suite, d, "orders", 1, time.Now().Add(-time.Second).UnixMilli())
 	batch := d.db.NewBatch()
 	defer batch.Close() //nolint:errcheck
-	s.Require().NoError(batch.Set(raft.DeliveryStateKey(key), []byte("invalid receipt")))
+	setStoredReceipt(s.T(), d.db, batch, key, []byte("invalid receipt"))
 	s.Require().NoError(batch.Commit(storage.Sync))
 	s.Require().Error(d.hub.RestoreStandaloneEpoch(d.db))
 	data, err := proto.Marshal(&deliverypb.DeliveryReceipt{Epoch: ^uint64(0)})
@@ -391,7 +391,7 @@ func (s *HubSuite) TestStandaloneEpochDoesNotIgnoreCorruptReceipts() {
 	data = append([]byte{'F', 'Q', 'R', 1}, data...)
 	batch = d.db.NewBatch()
 	defer batch.Close() //nolint:errcheck
-	s.Require().NoError(batch.Set(raft.DeliveryStateKey(key), data))
+	setStoredReceipt(s.T(), d.db, batch, key, data)
 	s.Require().NoError(batch.Commit(storage.Sync))
 	s.Require().ErrorContains(d.hub.RestoreStandaloneEpoch(d.db), "exhausted")
 }
@@ -649,4 +649,37 @@ func (s *HubSuite) TestBeginSendGrantsFullAckWindowAfterQueueWait() {
 	s.Require().False(sendDeadline.Before(started.Add(time.Minute)))
 	h.ExpireInFlight(sendDeadline.Add(time.Nanosecond))
 	s.Require().Empty(h.groupInFlight, "sent attempts must still time out")
+}
+
+func (s *HubSuite) TestBeginSendRejectsExpiredReservationBeforeSweep() {
+	d, _ := newPipelineTest(&s.Suite)
+	h := d.hub
+	ch := make(chan *pb.QueueMessage, 1)
+	h.Register("only", "orders", "workers", ch)
+	key := []byte("key")
+	s.Require().NotEmpty(h.DispatchToTopic("orders", &pb.QueueMessage{}, key))
+	msg := <-ch
+
+	h.inFlightMu.Lock()
+	record := h.deliveryRecords["only"][string(key)]
+	record.expires = time.Now().Add(-time.Second)
+	h.deliveryRecords["only"][string(key)] = record
+	h.inFlightMu.Unlock()
+
+	s.Require().False(h.BeginSend("only", msg))
+	s.Require().True(h.HasInFlightForConsumer("only", key), "the sweep has not released the reservation")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.runInFlightMaintenance(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	s.Require().Eventually(func() bool {
+		return !h.HasInFlightForConsumer("only", key)
+	}, time.Second, time.Millisecond)
 }

@@ -33,9 +33,8 @@ type IterOptions struct {
 	UpperBound []byte
 }
 
-// CacheRevisioner optionally exposes successful event-key Set commits. The
-// scheduler uses this notification to reset speculative scan backoff when new
-// messages arrive. It is not a payload freshness proof or a per-key version.
+// CacheRevisioner optionally exposes a generation advanced by event-key writes
+// and deletes. The scheduler uses it to revalidate discovered events.
 // Engines and wrappers without it retain the ordinary polling cadence.
 type CacheRevisioner interface {
 	CacheRevision() uint64

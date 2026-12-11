@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/futureq-io/futureq/internal/metrics"
+	raft "github.com/futureq-io/futureq/internal/raft/event"
+	"github.com/futureq-io/futureq/internal/repository"
 	"github.com/futureq-io/futureq/internal/storage"
 	"github.com/futureq-io/futureq/pkg/utils"
 	deliverypb "github.com/futureq-io/protocol/proto/go/delivery"
@@ -13,7 +15,7 @@ import (
 )
 
 // Entries own decoded protobuf data. Default proto.Unmarshal copies byte fields;
-// no iterator-owned memory or recipient decisions survive discovery.
+// no iterator-owned memory survives discovery.
 type preloadCandidate struct {
 	key     [utils.EventKeySize]byte
 	ready   bool // charged to the independent overdue admission allowance
@@ -21,24 +23,59 @@ type preloadCandidate struct {
 	payload cachedPayload
 }
 
-// cachedPayload owns immutable message data, never cached delivery eligibility.
+// cachedPayload holds the message and receipt from one storage read.
 type cachedPayload struct {
-	message *deliverypb.StoredDeliveryMessage
+	message  *deliverypb.StoredDeliveryMessage
+	receipt  *raft.DeliveryState
+	revision uint64
+	tracked  bool
+	version  *storage.EventVersion
 }
 
 func cachePayload(value []byte) (cachedPayload, error) {
-	var msg deliverypb.StoredDeliveryMessage
-	metrics.DeliveryPayloadDecodesTotal.WithLabelValues("discovery").Inc()
-	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(value, &msg); err != nil {
+	return decodePayload(value, "discovery")
+}
+
+func decodePayload(value []byte, stage string) (cachedPayload, error) {
+	data, receipt, err := repository.SplitStoredEvent(value)
+	if err != nil {
 		return cachedPayload{}, err
 	}
-	return cachedPayload{message: &msg}, nil
+	var payload cachedPayload
+	if len(receipt) != 0 {
+		payload.receipt, err = raft.UnmarshalDeliveryState(receipt)
+		if err != nil {
+			return cachedPayload{}, err
+		}
+	}
+	payload.message = new(deliverypb.StoredDeliveryMessage)
+	metrics.DeliveryPayloadDecodesTotal.WithLabelValues(stage).Inc()
+	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(data, payload.message); err != nil {
+		return cachedPayload{}, err
+	}
+	return payload, nil
+}
+
+func eventRevision(db storage.DB) (uint64, bool) {
+	if revision, ok := db.(storage.CacheRevisioner); ok {
+		return revision.CacheRevision(), true
+	}
+	return 0, false
+}
+
+func beginEventObservation(db storage.DB) (*storage.EventObservation, uint64, bool) {
+	if events := storage.EventCacheFor(db); events != nil {
+		return events.BeginObservation(), 0, false
+	}
+	revision, tracked := eventRevision(db)
+	return nil, revision, tracked
 }
 
 type topicPreload struct {
 	heapShift        uint         // 0/1: typed binary; 2/3: typed 4-ary/8-ary
 	readyCount       int          // scheduler-owned due credits; future entries are charged separately
 	repairGeneration uint64       // fences cursor resets against older scan results
+	repairWatch      bool         // standalone notification inbox is registered for this topic
 	valid            *atomic.Bool // optional generation fence, set by the production owner
 	epoch            uint64
 	assignmentEpoch  uint64

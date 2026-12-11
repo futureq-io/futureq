@@ -172,7 +172,15 @@ watermark or proof of cache completeness.
 Only results that actually enter admission trigger immediate refill, subject to
 reservations and fair rotation. A nonempty scan whose entries are stale,
 duplicated or unusable waits for the poll cadence.
-Due repair scans keep the poll cadence. Exhausted speculative future scans with
+Standalone repair coalesces committed publishes, NACKs, and expired deliveries
+into key ranges by topic and shard. Notifications wake discovery, and each lane
+takes its oldest pending range before opening the scan snapshot. A fallback sweep
+starts every `delivery.repairScanInterval` (default 5ms) on an available due
+discovery pass and visits each shard in the lane. It resumes on the next available
+pass when `delivery.repairScanWorkBudget` (default 1ms) or another scan limit is
+reached. Repair has independent time and payload allowances and shares the topic's
+candidate admission limit with forward discovery. Clustered due scans keep the
+poll cadence. Exhausted speculative future scans with
 no new candidates back off exponentially up to `delivery.preloadScanIdleMaxInterval`
 (default zero disables backoff; the effective limit is at least the poll
 interval). A successful commit containing event-key Sets increments one atomic notification

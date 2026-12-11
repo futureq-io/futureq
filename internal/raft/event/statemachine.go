@@ -8,7 +8,6 @@ import (
 	"io"
 	"sync"
 
-	"github.com/futureq-io/futureq/internal/config"
 	"github.com/futureq-io/futureq/internal/repository"
 	"github.com/futureq-io/futureq/internal/storage"
 	"github.com/futureq-io/futureq/pkg/utils"
@@ -30,7 +29,6 @@ type EventStateMachine struct {
 	repo            *repository.EventRepository
 	lastApplied     uint64
 	lastPersistedID uint64
-	receipts        receiptCache
 	logger          *zap.Logger
 	// Dragonboat allows Lookup to run concurrently with snapshot recovery.
 	catalogMu       sync.RWMutex
@@ -44,18 +42,21 @@ type EventStateMachine struct {
 	OnCompletedAttempts func([]CompletedAttempt)
 	// OnSnapshotRecovered reconciles local delivery state with restored receipts.
 	OnSnapshotRecovered func() error
+	// OnSnapshotRecovery fences delivery from the start of recovery until it succeeds.
+	OnSnapshotRecovery func(restoring bool)
 }
 
 // NewEventStateMachineFactory returns the factory function that Dragonboat
 // passes (clusterID, nodeID) to when it instantiates a new replica.
 func NewEventStateMachineFactory(db storage.DB, repo *repository.EventRepository, onDeleteKeys func(keys [][]byte), logger *zap.Logger) func(uint64, uint64) statemachine.IOnDiskStateMachine {
-	limits := config.DefaultDelivery().ReceiptCache
-	maxBytes, _ := limits.Bytes()
-	return NewEventStateMachineFactoryWithReceiptCache(db, repo, onDeleteKeys, nil, nil, logger, maxBytes, limits.MaxEntries)
+	return NewEventStateMachineFactoryWithCallbacks(db, repo, onDeleteKeys, nil, nil, logger)
 }
 
-// NewEventStateMachineFactoryWithReceiptCache uses validated per-replica cache limits.
-func NewEventStateMachineFactoryWithReceiptCache(db storage.DB, repo *repository.EventRepository, onDeleteKeys func(keys [][]byte), onCompletedAttempts func([]CompletedAttempt), onSnapshotRecovered func() error, logger *zap.Logger, maxBytes int64, maxEntries int) func(uint64, uint64) statemachine.IOnDiskStateMachine {
+func NewEventStateMachineFactoryWithCallbacks(db storage.DB, repo *repository.EventRepository, onDeleteKeys func(keys [][]byte), onCompletedAttempts func([]CompletedAttempt), onSnapshotRecovered func() error, logger *zap.Logger) func(uint64, uint64) statemachine.IOnDiskStateMachine {
+	return NewEventStateMachineFactoryWithRecovery(db, repo, onDeleteKeys, onCompletedAttempts, onSnapshotRecovered, nil, logger)
+}
+
+func NewEventStateMachineFactoryWithRecovery(db storage.DB, repo *repository.EventRepository, onDeleteKeys func(keys [][]byte), onCompletedAttempts func([]CompletedAttempt), onSnapshotRecovered func() error, onSnapshotRecovery func(bool), logger *zap.Logger) func(uint64, uint64) statemachine.IOnDiskStateMachine {
 	return func(clusterID uint64, nodeID uint64) statemachine.IOnDiskStateMachine {
 		return &EventStateMachine{
 			clusterID:           clusterID,
@@ -63,10 +64,10 @@ func NewEventStateMachineFactoryWithReceiptCache(db storage.DB, repo *repository
 			db:                  db,
 			repo:                repo,
 			logger:              logger.Named("event_sm"),
-			receipts:            newReceiptCache(maxBytes, maxEntries),
 			OnDeleteKeys:        onDeleteKeys,
 			OnCompletedAttempts: onCompletedAttempts,
 			OnSnapshotRecovered: onSnapshotRecovered,
+			OnSnapshotRecovery:  onSnapshotRecovery,
 		}
 	}
 }
@@ -153,19 +154,23 @@ func (s *EventStateMachine) applyEntry(batch storage.Batch, delivery *DeliveryBa
 				it.ID = lastID + 1
 			}
 			lastID = it.ID
-			bucket := utils.ShardStorageBucket(it.ShardSlot, it.Bucket)
-			key, err := s.repo.StoreRawWithBatch(batch, it.ID, bucket, it.TopicHash, it.Indexes, it.Msg)
-			if err != nil {
-				return statemachine.Result{}, nil, 0, fmt.Errorf("raft: StoreRawWithBatch: %w", err)
-			}
-			delivery.ObserveStore(key)
+			var state *DeliveryState
 			if len(it.Receipt) > 0 {
-				state, err := UnmarshalDeliveryState(it.Receipt)
+				state, err = UnmarshalDeliveryState(it.Receipt)
 				if err != nil {
 					return statemachine.Result{}, nil, 0, err
 				}
-				delivery.save(key, state)
 			}
+			bucket := utils.ShardStorageBucket(it.ShardSlot, it.Bucket)
+			data, err := repository.EncodeStoredEvent(it.Msg, it.Receipt)
+			if err != nil {
+				return statemachine.Result{}, nil, 0, err
+			}
+			key, err := s.repo.StoreRawWithBatch(batch, it.ID, bucket, it.TopicHash, it.Indexes, data)
+			if err != nil {
+				return statemachine.Result{}, nil, 0, fmt.Errorf("raft: StoreRawWithBatch: %w", err)
+			}
+			delivery.ObserveStore(key, it.Msg, state)
 			if it.ID > maxID {
 				maxID = it.ID
 			}
@@ -204,7 +209,6 @@ func (s *EventStateMachine) applyEntry(batch storage.Batch, delivery *DeliveryBa
 func (s *EventStateMachine) Update(entries []statemachine.Entry) ([]statemachine.Entry, error) {
 	batch := s.db.NewBatch()
 	delivery := NewDeliveryBatch(s.db, batch)
-	delivery.receipts = &s.receipts
 
 	defer batch.Close() //nolint:errcheck
 
@@ -244,7 +248,6 @@ func (s *EventStateMachine) Update(entries []statemachine.Entry) ([]statemachine
 	if err := batch.Commit(storage.NoSync); err != nil {
 		return nil, err
 	}
-	s.receipts.commit(delivery)
 	s.lastApplied = lastApplied
 	s.lastPersistedID = lastID
 	s.repo.ObserveID(lastID)
@@ -359,7 +362,13 @@ func (s *EventStateMachine) RecoverFromSnapshot(r io.Reader, stopc <-chan struct
 	// If recovery fails after clearing the database, catalog reads must still
 	// fail until a complete snapshot has been restored.
 	s.recoveryPending = true
-	s.receipts.reset()
+	if s.OnSnapshotRecovery != nil {
+		s.OnSnapshotRecovery(true)
+	}
+	events := storage.EventCacheFor(s.db)
+	if events != nil {
+		events.SetRestoring(true)
+	}
 
 	if err := s.clearDB(stopc); err != nil {
 		return err
@@ -434,6 +443,12 @@ func (s *EventStateMachine) RecoverFromSnapshot(r io.Reader, stopc <-chan struct
 	s.lastPersistedID = lastID
 	s.repo.ObserveID(lastID)
 	s.recoveryPending = false
+	if events != nil {
+		events.SetRestoring(false)
+	}
+	if s.OnSnapshotRecovery != nil {
+		s.OnSnapshotRecovery(false)
+	}
 
 	return nil
 }

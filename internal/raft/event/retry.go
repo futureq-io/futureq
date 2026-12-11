@@ -3,7 +3,6 @@ package raft
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -354,14 +353,10 @@ func (b *DeliveryBatch) startAttempt(state *DeliveryState, i uint32, previous *d
 }
 
 func (b *DeliveryBatch) retryMessage(key []byte, nowMs int64) (*deliverypb.StoredMessageMetadata, error) {
-	data, closer, err := b.db.Get(key)
-	if errors.Is(err, storage.ErrNotFound) {
+	data := b.messages[string(key)]
+	if data == nil {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	defer closer.Close() //nolint:errcheck
 	message := new(deliverypb.StoredMessageMetadata)
 	if err := deliveryUnmarshal.Unmarshal(data, message); err != nil {
 		return nil, err

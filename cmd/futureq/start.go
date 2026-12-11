@@ -20,7 +20,6 @@ import (
 	"github.com/futureq-io/futureq/internal/config"
 	"github.com/futureq-io/futureq/internal/dispatcher"
 	"github.com/futureq-io/futureq/internal/metrics"
-	raft "github.com/futureq-io/futureq/internal/raft/event"
 	"github.com/futureq-io/futureq/pkg/log"
 	pb "github.com/futureq-io/protocol/proto/go"
 	"github.com/futureq-io/stormoar/v4/statemachine"
@@ -149,8 +148,6 @@ func startRun(cmd *cobra.Command, _ []string) {
 			defer cancel()
 			return a.NodeHost.SyncPropose(ctx, a.NodeHost.GetNoOPSession(cfg.Cluster.ShardID), cmd)
 		}
-	} else if maxBytes, _ := cfg.Delivery.ReceiptCache.MaxBytes.Bytes(); maxBytes > 0 {
-		ledger.StandaloneReceipts = raft.NewStandaloneReceiptCache(maxBytes, cfg.Delivery.ReceiptCache.MaxEntries)
 	}
 	deleter := dispatcher.NewDeleter(ledger, deleteInterval, logger)
 	deleter.AckQueueCapacity = cfg.Delivery.AckQueueCapacity
@@ -171,9 +168,11 @@ func startRun(cmd *cobra.Command, _ []string) {
 	disp.HeapType = cfg.Delivery.HeapType
 	logger.Info("delivery heap selected", zap.String("heapType", string(disp.HeapType)))
 	disp.TimeBucket = cfg.Delivery.TimeBucket
+	disp.RepairScanInterval = cfg.Delivery.RepairScanInterval
+	disp.RepairScanWorkBudget = cfg.Delivery.RepairScanWorkBudget
 	disp.DiscoveryWorkers = cfg.Delivery.DiscoveryWorkers
 	disp.ShardWorkers = cfg.Delivery.ShardWorkers
-	if cpus := runtime.GOMAXPROCS(0); cfg.Cluster.Enabled && disp.ShardWorkers > cpus/disp.DiscoveryWorkers {
+	if cpus := runtime.GOMAXPROCS(0); disp.ShardWorkers > cpus/disp.DiscoveryWorkers {
 		logger.Warn("configured discovery and shard worker product exceeds GOMAXPROCS",
 			zap.Int("discoveryWorkers", disp.DiscoveryWorkers), zap.Int("shardWorkers", disp.ShardWorkers), zap.Int("gomaxprocs", cpus))
 	}
@@ -198,8 +197,6 @@ func startRun(cmd *cobra.Command, _ []string) {
 		disp.RemoveInFlight(key)
 		hub.RemoveDeletedBatch([][]byte{key})
 	}
-	hub.OnNack = disp.RemoveInFlight
-
 	// ── Prometheus metrics server ──────────────────────────────────────────────
 	// Start before Raft so the liveness/readiness probes have something to hit
 	// while the Raft cluster is still forming.
@@ -215,10 +212,11 @@ func startRun(cmd *cobra.Command, _ []string) {
 	// is committed. We wire it to the dispatcher so in-flight entries are
 	// removed immediately without waiting for the next scan pass.
 	if cfg.Cluster.Enabled {
+		hub.OnNack = disp.RemoveInFlight
 		if err := a.StartRaft(joining, func(keys [][]byte) {
 			ledger.RemoveRetryTransports(keys)
 			ledger.OnDelete(keys)
-		}, ledger.CompleteRetryAttempts, ledger.ReconcileRetryAttempts); err != nil {
+		}, ledger.CompleteRetryAttempts, ledger.ReconcileRetryAttempts, hub.SetEventSnapshotRecovery); err != nil {
 			logger.Fatal("failed to start raft", zap.Error(err))
 		}
 		hub.SetGroupMembership(a.MetadataSM.ConsumerGroup)
@@ -241,6 +239,13 @@ func startRun(cmd *cobra.Command, _ []string) {
 			defer a.ComponentShutdownDone()
 			consumerMetadataLoop(a.Ctx, a, hub, logger)
 		}()
+	} else {
+		hub.EnableStandaloneShardScans()
+		hub.OnNack = func(key []byte) {
+			disp.RemoveInFlight(key)
+			hub.NotifyRepair(key)
+		}
+		ledger.OnRetryExpired = hub.NotifyRepair
 	}
 
 	a.RegisterComponentWithShutdown()

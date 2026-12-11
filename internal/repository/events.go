@@ -1,9 +1,11 @@
 package repository
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -11,12 +13,58 @@ import (
 	"github.com/futureq-io/futureq/pkg/utils"
 	storagepb "github.com/futureq-io/protocol/proto/go/storage"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
 // LastIDKey persists the highest applied event ID. Snapshots include it
 // (full DB scan), so recovery restores it automatically.
 var LastIDKey = []byte("metadata/event-repo/last-id")
+
+// The broker prepends this private protobuf field to stored messages. Keeping
+// it first lets receipt-only readers skip the message bytes entirely. Ordinary
+// StoredMessage decoders ignore the field.
+const storedReceiptField protowire.Number = 50000
+
+var storedReceiptTag = protowire.AppendTag(nil, storedReceiptField, protowire.BytesType)
+
+func EncodeStoredEvent(message, receipt []byte) ([]byte, error) {
+	if len(receipt) == 0 {
+		return message, nil
+	}
+	size, err := storedEventSize(len(message), len(receipt))
+	if err != nil {
+		return nil, err
+	}
+	data := make([]byte, 0, size)
+	data = append(data, storedReceiptTag...)
+	data = protowire.AppendBytes(data, receipt)
+	return append(data, message...), nil
+}
+
+func storedEventSize(messageLen, receiptLen int) (int, error) {
+	// Add the small header in uint64 because receiptLen can be as large as MaxInt.
+	headerLen := len(storedReceiptTag) + protowire.SizeVarint(uint64(receiptLen))
+	prefixLen := uint64(receiptLen) + uint64(headerLen)
+	if prefixLen > uint64(math.MaxInt)-uint64(messageLen) {
+		return 0, errors.New("encoded event size exceeds int range")
+	}
+	return int(prefixLen + uint64(messageLen)), nil
+}
+
+// SplitStoredEvent returns slices into value. An event may have no receipt
+// before an internal prepare command establishes its recipients.
+func SplitStoredEvent(value []byte) (message, receipt []byte, err error) {
+	if !bytes.HasPrefix(value, storedReceiptTag) {
+		return value, nil, nil
+	}
+	body := value[len(storedReceiptTag):]
+	receipt, n := protowire.ConsumeBytes(body)
+	if n < 0 {
+		return nil, nil, protowire.ParseError(n)
+	}
+	return body[n:], receipt, nil
+}
 
 // EventRepository builds event keys and stores events.
 //
@@ -60,20 +108,26 @@ func (er *EventRepository) NextID() uint64 {
 	return er.nextID.Add(1)
 }
 
-// StoreWithBatch marshals msg and adds it to an existing Pebble batch using
-// the caller-supplied leader-assigned ID. It returns the 25-byte event key.
-func (er *EventRepository) StoreWithBatch(b storage.Batch, id uint64, msg *storagepb.StoredMessage) ([]byte, error) {
+// StoreWithBatch writes a standalone message and its receipt under the supplied
+// ID in a randomly selected virtual shard. It returns the 25-byte event key.
+func (er *EventRepository) StoreWithBatch(b storage.Batch, id uint64, msg *storagepb.StoredMessage, receipt []byte, shardCount int) ([]byte, error) {
 	fireAtMs := msg.EnqueuedAtUnixMs + msg.DelayMs
 	bucket := utils.CalculateBucket(fireAtMs, er.bucketSize)
-	topicHash := utils.TopicHash(msg.Topic)
-	key := utils.EventKey(bucket, topicHash, id)
+	// Standalone always uses a virtual shard. The payload retains the exact
+	// due time when the time bucket exceeds what fits in the key.
+	bucket, slot := utils.ChooseStorageBucket(min(bucket, utils.MaxVirtualTimeBucket), shardCount)
+	key := utils.ShardStorageBucket(slot, bucket).EventKey(utils.TopicHash(msg.Topic), id)
 
 	data, err := proto.Marshal(msg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal message for topic %q: %w", msg.Topic, err)
 	}
 
-	if err := b.Set(key, data); err != nil {
+	value, err := EncodeStoredEvent(data, receipt)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.Set(key, value); err != nil {
 		return nil, err
 	}
 

@@ -292,8 +292,6 @@ func (s *DeadLetterDeliverySuite) exerciseDeadLetters(engine string, sendLimit i
 	logger := zap.NewNop()
 	ledger := dispatcher.NewDeliveryLedger(a.DB, hub.LocalDeliveryRecipients, dispatcher.NewDirectDeleteBackend(a.DB, logger), nil)
 	ledger.ConfigureRetryOutcomes(16)
-	ledger.StandaloneReceipts = raft.NewStandaloneReceiptCache(1<<20, 128)
-	producer.StandalonePublishLedger = ledger
 	a.Subscriptions.ApplyLocal = ledger.ApplySubscription
 	deleter := dispatcher.NewDeleter(ledger, time.Millisecond, logger)
 	deleter.AcknowledgeBatch = ledger.Acknowledge

@@ -15,6 +15,7 @@ import (
 
 	"github.com/futureq-io/futureq/internal/metrics"
 	raft "github.com/futureq-io/futureq/internal/raft/event"
+	"github.com/futureq-io/futureq/internal/repository"
 	"github.com/futureq-io/futureq/internal/storage"
 	"github.com/futureq-io/futureq/pkg/raft/metadata"
 	"github.com/futureq-io/futureq/pkg/utils"
@@ -186,15 +187,23 @@ type groupDeliveryKey struct {
 	key   string
 }
 
+type queuedEvent struct {
+	version     *storage.EventVersion
+	ttlDeadline int64
+}
+
 type deliveryRecord struct {
-	message    *pb.QueueMessage
-	topic      string
-	group      string
-	expires    time.Time
-	epoch      uint64
-	sending    bool // true only after the sender authorizes an actual stream send
-	ackPending bool // ACK received, but persistence has not completed
-	token      []byte
+	event       *queuedEvent
+	message     *pb.QueueMessage
+	topic       string
+	group       string
+	expires     time.Time
+	ttlDeadline int64
+	epoch       uint64
+	recovery    uint64
+	sending     bool // true only after the sender authorizes an actual stream send
+	ackPending  bool // ACK received, but persistence has not completed
+	token       []byte
 }
 
 // topicAssignment is immutable after publication. Local registry changes
@@ -228,6 +237,10 @@ type Hub struct {
 	registryEpoch   uint64
 	assignmentEpoch uint64
 	inFlightTimeout time.Duration
+	eventRecovery   uint64
+	eventRecovering bool
+
+	standaloneShardScans bool
 
 	// topics: topic → *TopicSubscription
 	topics map[string]*TopicSubscription
@@ -246,6 +259,113 @@ type Hub struct {
 	wakeCh   chan struct{}
 	// OnNack immediately clears the dispatcher's local in-flight entry.
 	OnNack func([]byte)
+
+	repairMu sync.Mutex
+	repairs  map[uint64]map[int]repairRange // only topics with an active standalone discovery watch
+}
+
+func (h *Hub) watchRepair(hash uint64) {
+	h.repairMu.Lock()
+	defer h.repairMu.Unlock()
+	if h.repairs == nil {
+		h.repairs = make(map[uint64]map[int]repairRange)
+	}
+	h.repairs[hash] = make(map[int]repairRange)
+}
+
+func (h *Hub) unwatchRepair(hash uint64) {
+	h.repairMu.Lock()
+	delete(h.repairs, hash)
+	h.repairMu.Unlock()
+}
+
+// NotifyRepair coalesces committed writes and released deliveries by topic
+// and shard. A range taken by a scanner is independent of later notifications.
+func (h *Hub) NotifyRepair(keys ...[]byte) {
+	h.repairMu.Lock()
+	var marked bool
+	var now time.Time
+	for _, key := range keys {
+		if len(key) != utils.EventKeySize {
+			continue
+		}
+		ranges := h.repairs[binary.BigEndian.Uint64(key[:8])]
+		slot := utils.EventShardSlot(key)
+		if ranges == nil || slot == 0 {
+			continue
+		}
+		pending, exists := ranges[slot]
+		if !exists {
+			if now.IsZero() {
+				now = time.Now()
+			}
+			pending = repairRange{first: [utils.EventKeySize]byte(key), last: [utils.EventKeySize]byte(key), queued: now}
+		} else {
+			if bytes.Compare(key, pending.first[:]) < 0 {
+				pending.first = [utils.EventKeySize]byte(key)
+			}
+			if bytes.Compare(key, pending.last[:]) > 0 {
+				pending.last = [utils.EventKeySize]byte(key)
+			}
+		}
+		ranges[slot] = pending
+		marked = true
+	}
+	h.repairMu.Unlock()
+	if marked {
+		select {
+		case h.wakeCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (h *Hub) hasRepair(hash uint64, slots shardSlotRanges) bool {
+	h.repairMu.Lock()
+	defer h.repairMu.Unlock()
+	for slot := range h.repairs[hash] {
+		if slots == nil || slots.next(slot) == slot {
+			return true
+		}
+	}
+	return false
+}
+
+// Take the range with the oldest due bucket that was queued before the current sweep.
+func (h *Hub) takeRepair(hash uint64, slots shardSlotRanges, before time.Time) (repairRange, int) {
+	return h.oldestRepair(hash, slots, before, true)
+}
+
+func (h *Hub) oldestRepair(hash uint64, slots shardSlotRanges, before time.Time, take bool) (repairRange, int) {
+	h.repairMu.Lock()
+	defer h.repairMu.Unlock()
+	ranges := h.repairs[hash]
+	var oldest repairRange
+	var chosen int
+	for slot, pending := range ranges {
+		if slots.next(slot) != slot || (!before.IsZero() && pending.queued.After(before)) {
+			continue
+		}
+		if chosen == 0 || repairBefore(pending, slot, oldest, chosen) {
+			oldest, chosen = pending, slot
+		}
+	}
+	if take {
+		delete(ranges, chosen)
+	}
+	return oldest, chosen
+}
+
+func repairBefore(a repairRange, aSlot int, b repairRange, bSlot int) bool {
+	_, aDue, _, _ := utils.ParseEventKey(a.first[:])
+	_, bDue, _, _ := utils.ParseEventKey(b.first[:])
+	if aDue != bDue {
+		return aDue < bDue
+	}
+	if !a.queued.Equal(b.queued) {
+		return a.queued.Before(b.queued)
+	}
+	return aSlot < bSlot
 }
 
 // WithConsumerRegistry serializes local registration proposals and stale-ID
@@ -271,6 +391,14 @@ func (h *Hub) SetLocalReplica(nodeID uint64) {
 	h.deliveryMu.Lock()
 	defer h.deliveryMu.Unlock()
 	h.localReplica = nodeID
+	h.assignmentEpoch++
+}
+
+// EnableStandaloneShardScans lets local consumers read all virtual shards.
+func (h *Hub) EnableStandaloneShardScans() {
+	h.deliveryMu.Lock()
+	defer h.deliveryMu.Unlock()
+	h.standaloneShardScans = true
 	h.assignmentEpoch++
 }
 
@@ -420,6 +548,10 @@ func (h *Hub) DispatchToTopic(topic string, msg *pb.QueueMessage, deliveryTag []
 // DispatchPrepared skips interests already completed in the durable manifest.
 // A nil manifest retains the Hub's direct-use behavior for callers without a ledger.
 func (h *Hub) DispatchPrepared(topic string, msg *pb.QueueMessage, deliveryTag []byte, manifest *raft.DeliveryState) []string {
+	return h.dispatchPrepared(topic, msg, deliveryTag, manifest, nil)
+}
+
+func (h *Hub) dispatchPrepared(topic string, msg *pb.QueueMessage, deliveryTag []byte, manifest *raft.DeliveryState, event *queuedEvent) []string {
 	h.deliveryMu.RLock()
 	defer h.deliveryMu.RUnlock()
 	if !h.permitted() {
@@ -486,7 +618,7 @@ func (h *Hub) DispatchPrepared(topic string, msg *pb.QueueMessage, deliveryTag [
 			selected = h.strategy.Select(consumers, msg)
 			eligible = consumers
 		}
-		if selected != nil && h.trySendGroup(selected, eligible, msg, deliveryTag) {
+		if selected != nil && h.trySendGroup(selected, eligible, msg, deliveryTag, event) {
 			sentTo = append(sentTo, gid)
 		}
 	}
@@ -496,7 +628,7 @@ func (h *Hub) DispatchPrepared(topic string, msg *pb.QueueMessage, deliveryTag [
 		if manifest != nil && !manifest.Ready(metadata.DeliveryRecipient("", c.ID)) {
 			continue
 		}
-		if h.trySend(c, msg, deliveryTag) == sendAccepted {
+		if h.trySend(c, msg, deliveryTag, event) == sendAccepted {
 			sentTo = append(sentTo, "")
 		}
 	}
@@ -548,20 +680,20 @@ const (
 	sendWorkerAtLimit
 )
 
-func (h *Hub) trySendGroup(selected *ConsumerEntry, eligible []*ConsumerEntry, msg *pb.QueueMessage, deliveryTag []byte) bool {
+func (h *Hub) trySendGroup(selected *ConsumerEntry, eligible []*ConsumerEntry, msg *pb.QueueMessage, deliveryTag []byte, event *queuedEvent) bool {
 	reservation := groupDeliveryKey{topic: selected.Topic, group: selected.Group, key: string(deliveryTag)}
 	h.inFlightMu.Lock()
-	outcome := h.trySendGroupLocked(selected, eligible, msg, deliveryTag, reservation)
+	outcome := h.trySendGroupLocked(selected, eligible, msg, deliveryTag, reservation, event)
 	h.inFlightMu.Unlock()
 	h.reportSendRejection(selected, outcome)
 	return outcome == sendAccepted
 }
 
-func (h *Hub) trySendGroupLocked(selected *ConsumerEntry, eligible []*ConsumerEntry, msg *pb.QueueMessage, deliveryTag []byte, reservation groupDeliveryKey) sendOutcome {
+func (h *Hub) trySendGroupLocked(selected *ConsumerEntry, eligible []*ConsumerEntry, msg *pb.QueueMessage, deliveryTag []byte, reservation groupDeliveryKey, event *queuedEvent) sendOutcome {
 	if _, exists := h.groupInFlight[reservation]; exists {
 		return sendAlreadyInFlight
 	}
-	outcome := h.enqueueLocked(selected, msg, deliveryTag, reservation)
+	outcome := h.enqueueLocked(selected, msg, deliveryTag, reservation, event)
 	if outcome == sendAccepted || outcome == sendAlreadyInFlight || len(eligible) <= 1 {
 		return outcome
 	}
@@ -579,7 +711,7 @@ func (h *Hub) trySendGroupLocked(selected *ConsumerEntry, eligible []*ConsumerEn
 		if worker == selected {
 			continue
 		}
-		switch result := h.enqueueLocked(worker, msg, deliveryTag, reservation); result {
+		switch result := h.enqueueLocked(worker, msg, deliveryTag, reservation, event); result {
 		case sendAccepted, sendAlreadyInFlight:
 			return result
 		case sendQueueFull:
@@ -590,10 +722,10 @@ func (h *Hub) trySendGroupLocked(selected *ConsumerEntry, eligible []*ConsumerEn
 }
 
 // trySend delivers to an independent universal recipient.
-func (h *Hub) trySend(c *ConsumerEntry, msg *pb.QueueMessage, deliveryTag []byte) sendOutcome {
+func (h *Hub) trySend(c *ConsumerEntry, msg *pb.QueueMessage, deliveryTag []byte, event *queuedEvent) sendOutcome {
 	reservation := groupDeliveryKey{key: string(deliveryTag)}
 	h.inFlightMu.Lock()
-	outcome := h.enqueueLocked(c, msg, deliveryTag, reservation)
+	outcome := h.enqueueLocked(c, msg, deliveryTag, reservation, event)
 	h.inFlightMu.Unlock()
 	h.reportSendRejection(c, outcome)
 	return outcome
@@ -601,7 +733,7 @@ func (h *Hub) trySend(c *ConsumerEntry, msg *pb.QueueMessage, deliveryTag []byte
 
 // enqueueLocked publishes the delivery and installs its reservation while
 // the caller holds inFlightMu. A group checks that reservation before trying workers.
-func (h *Hub) enqueueLocked(c *ConsumerEntry, msg *pb.QueueMessage, deliveryTag []byte, reservation groupDeliveryKey) sendOutcome {
+func (h *Hub) enqueueLocked(c *ConsumerEntry, msg *pb.QueueMessage, deliveryTag []byte, reservation groupDeliveryKey, event *queuedEvent) sendOutcome {
 	records := h.deliveryRecords[c.ID]
 	// A fast sender with stalled ACKs must not turn a bounded channel into an
 	// unbounded retry map. Expiry or ACK releases one of these fixed slots.
@@ -631,7 +763,15 @@ func (h *Hub) enqueueLocked(c *ConsumerEntry, msg *pb.QueueMessage, deliveryTag 
 			records = make(map[string]deliveryRecord)
 			h.deliveryRecords[c.ID] = records
 		}
-		records[reservation.key] = deliveryRecord{message: queued, topic: c.Topic, group: c.Group, expires: time.Now().Add(h.inFlightTimeout), epoch: h.permitEpoch}
+		record := deliveryRecord{message: queued, topic: c.Topic, group: c.Group, expires: queuedAt.Add(h.inFlightTimeout), epoch: h.permitEpoch, recovery: h.eventRecovery}
+		if event != nil {
+			record.ttlDeadline = event.ttlDeadline
+			if event.version != nil {
+				event.version.Retain()
+				record.event = event
+			}
+		}
+		records[reservation.key] = record
 		if reservation.group != "" {
 			h.groupInFlight[reservation] = c.ID
 		}
@@ -664,6 +804,9 @@ func (h *Hub) reportSendRejection(c *ConsumerEntry, outcome sendOutcome) {
 // The caller must hold inFlightMu.
 func (h *Hub) removeDeliveryRecordLocked(consumerID, key string) {
 	if record, exists := h.deliveryRecords[consumerID][key]; exists {
+		if record.event != nil {
+			record.event.version.Release()
+		}
 		delete(h.deliveryRecords[consumerID], key)
 		if record.group != "" {
 			reservation := groupDeliveryKey{topic: record.topic, group: record.group, key: key}
@@ -784,10 +927,7 @@ func (h *Hub) GroupsForTopic(topic string) []string {
 // workers. Existing receipts outlive the Hub, so a new process must start above
 // their epochs to retire its predecessor's ephemeral universal interests.
 func (h *Hub) RestoreStandaloneEpoch(db storage.DB) (err error) {
-	prefix := []byte("metadata/delivery/")
-	upper := append([]byte(nil), prefix...)
-	upper[len(upper)-1]++
-	iter, err := db.NewIter(&storage.IterOptions{LowerBound: prefix, UpperBound: upper})
+	iter, err := db.NewIter(nil)
 	if err != nil {
 		return err
 	}
@@ -798,7 +938,17 @@ func (h *Hub) RestoreStandaloneEpoch(db storage.DB) (err error) {
 	}()
 	var epoch uint64
 	for iter.First(); iter.Valid(); iter.Next() {
-		receiptEpoch, err := raft.DeliveryStateEpoch(iter.Value())
+		if len(iter.Key()) != utils.EventKeySize {
+			continue
+		}
+		_, receipt, err := repository.SplitStoredEvent(iter.Value())
+		if err != nil {
+			return fmt.Errorf("read standalone delivery epoch: %w", err)
+		}
+		if len(receipt) == 0 {
+			continue
+		}
+		receiptEpoch, err := raft.DeliveryStateEpoch(receipt)
 		if err != nil {
 			return fmt.Errorf("read standalone delivery epoch: %w", err)
 		}
@@ -827,13 +977,14 @@ type localGroup struct {
 // used to filter a chunk. Queueing still validates the live epoch under the
 // rebalance lock; this view is never itself a delivery permit.
 type InterestView struct {
-	Epoch           uint64
-	Active          bool
-	Recipients      []string
-	groups          []localGroup
-	universal       []*ConsumerEntry
-	sharded         bool
-	assignmentEpoch uint64
+	Epoch                uint64
+	Active               bool
+	Recipients           []string
+	groups               []localGroup
+	universal            []*ConsumerEntry
+	sharded              bool
+	standaloneShardScans bool
+	assignmentEpoch      uint64
 }
 
 func (h *Hub) SetDeliveryView(source func(string) metadata.TopicDeliveryView) {
@@ -858,7 +1009,10 @@ func (h *Hub) InterestView(topic string) InterestView {
 		}
 		return InterestView{}
 	}
-	view := InterestView{Active: true, Epoch: h.registryEpoch, sharded: h.localReplica != 0, assignmentEpoch: h.assignmentEpoch}
+	view := InterestView{
+		Active: true, Epoch: h.registryEpoch, assignmentEpoch: h.assignmentEpoch,
+		sharded: h.localReplica != 0 || h.standaloneShardScans, standaloneShardScans: h.standaloneShardScans,
+	}
 	var global metadata.TopicDeliveryView
 	if h.deliveryView != nil {
 		global = h.deliveryView(topic)
@@ -884,7 +1038,7 @@ func (h *Hub) InterestView(topic string) InterestView {
 		if (h.deliveryView != nil || h.groupMembers != nil) && len(entry.members) == 0 {
 			continue
 		}
-		if view.sharded {
+		if h.localReplica != 0 {
 			entry.replica = describeReplica(entry.members, h.localReplica, distribution)
 			entry.local = entry.replica.localWorkers(entry.members, consumers)
 		}
@@ -952,11 +1106,12 @@ func (group localGroup) owner(slot, count int, key []byte) *ConsumerEntry {
 // ownedShardSlots returns the union of local group ranges for the requested layouts.
 func (v InterestView) ownedShardSlots(layouts int) shardSlotRanges {
 	var owned shardSlotRanges
+	allShards := len(v.universal) != 0 || (v.standaloneShardScans && len(v.groups) != 0)
 	for count := 1; count <= utils.MaxVirtualShards; count *= 2 {
 		if layouts&count == 0 {
 			continue
 		}
-		if len(v.universal) != 0 {
+		if allShards {
 			owned = append(owned, shardSlotRange{count, 2 * count})
 			continue
 		}
@@ -1036,6 +1191,7 @@ func (h *Hub) PermitNeedsRenewal(budget time.Duration) bool {
 // BeginSend validates the exact buffered pointer and authorizes the actual
 // attempt. ACKs are accepted only after this point. The in-flight drain keeps
 // rebalances safe while the network send runs outside these locks.
+// An ACK racing reservation cleanup may allow a duplicate delivery.
 func (h *Hub) BeginSend(consumerID string, msg *pb.QueueMessage) bool {
 	return h.beginSend(consumerID, msg, nil, time.Time{})
 }
@@ -1055,7 +1211,7 @@ func (h *Hub) ActivateRetrySend(consumerID string, msg *pb.QueueMessage, token [
 	defer h.inFlightMu.Unlock()
 	key := string(msg.DeliveryTag)
 	record, exists := h.deliveryRecords[consumerID][key]
-	if !exists || record.message != msg || !bytes.Equal(record.token, token) ||
+	if !exists || record.message != msg || record.recovery != h.eventRecovery || !bytes.Equal(record.token, token) ||
 		!time.Now().Before(record.expires) || (h.version != nil && record.epoch != h.permitEpoch) {
 		return false
 	}
@@ -1073,25 +1229,29 @@ func (h *Hub) beginSend(consumerID string, msg *pb.QueueMessage, token []byte, d
 	}
 	h.inFlightMu.Lock()
 	defer h.inFlightMu.Unlock()
-	record, exists := h.deliveryRecords[consumerID][string(msg.DeliveryTag)]
-	if !exists || record.sending || record.ackPending || record.message != msg || !time.Now().Before(record.expires) || (h.version != nil && record.epoch != h.permitEpoch) {
+	key := string(msg.DeliveryTag)
+	record, exists := h.deliveryRecords[consumerID][key]
+	now := time.Now()
+	if !exists || record.sending || record.ackPending || record.message != msg ||
+		record.recovery != h.eventRecovery || !now.Before(record.expires) || (h.version != nil && record.epoch != h.permitEpoch) {
 		return false
 	}
-	if msg.MaxRetries != nil && (len(token) != raft.AttemptTokenSize || !time.Now().Before(deadline)) {
+	if msg.MaxRetries != nil && (len(token) != raft.AttemptTokenSize || !now.Before(deadline)) {
 		return false
 	}
-	if time.Now().UnixMilli() < msg.EnqueuedAtUnixMs+msg.DelayMs {
+	nowMs := now.UnixMilli()
+	if nowMs < msg.EnqueuedAtUnixMs+msg.DelayMs || (record.ttlDeadline != 0 && nowMs >= record.ttlDeadline) {
 		return false
 	}
 	record.sending = true
 	// The queue has its own bounded lifetime. Once a send starts, grant a full
 	// ACK window so time buffered behind another send does not shorten it.
-	record.expires = time.Now().Add(h.inFlightTimeout)
+	record.expires = now.Add(h.inFlightTimeout)
 	if len(token) != 0 {
 		record.token = token
 		record.expires = deadline
 	}
-	h.deliveryRecords[consumerID][string(msg.DeliveryTag)] = record
+	h.deliveryRecords[consumerID][key] = record
 	return true
 }
 
@@ -1364,6 +1524,9 @@ func (h *Hub) GrantDeliveryPermit(epoch uint64, readStarted time.Time) {
 // permitted requires deliveryMu to be held. Minority partitions, delayed
 // reads, and newly installed snapshots cannot keep serving stale assignments.
 func (h *Hub) permitted() bool {
+	if h.eventRecovering {
+		return false
+	}
 	if h.version == nil {
 		return true
 	}
@@ -1380,24 +1543,46 @@ func (h *Hub) CanSend(consumerID string, msg *pb.QueueMessage) bool {
 	h.inFlightMu.Lock()
 	defer h.inFlightMu.Unlock()
 	record, exists := h.deliveryRecords[consumerID][string(msg.DeliveryTag)]
-	return exists && !record.ackPending && record.message == msg && time.Now().Before(record.expires) && (h.version == nil || record.epoch == h.permitEpoch)
+	return exists && !record.ackPending && record.message == msg && record.recovery == h.eventRecovery &&
+		time.Now().Before(record.expires) && (h.version == nil || record.epoch == h.permitEpoch)
+}
+
+// SetEventSnapshotRecovery fences queued reservations across replacement of the
+// event store. Delivery can resume only after recovery succeeds.
+func (h *Hub) SetEventSnapshotRecovery(restoring bool) {
+	h.deliveryMu.Lock()
+	defer h.deliveryMu.Unlock()
+	if restoring {
+		h.eventRecovery++
+		h.assignmentEpoch++
+	}
+	h.eventRecovering = restoring
+	h.permitUntil = time.Time{}
 }
 
 // ExpireInFlight runs even while dispatch is frozen. Stalled consumers cannot
 // hold a rebalance forever, and old buffered sends are rejected by CanSend.
 func (h *Hub) ExpireInFlight(now time.Time) {
 	h.inFlightMu.Lock()
-	defer h.inFlightMu.Unlock()
+	var expired [][]byte
 	for id, keys := range h.inFlightByConsumer {
 		kept := keys[:0]
 		for _, key := range keys {
-			if record, exists := h.deliveryRecords[id][string(key)]; exists && now.Before(record.expires) {
+			record, exists := h.deliveryRecords[id][string(key)]
+			if exists && now.Before(record.expires) {
 				kept = append(kept, key)
 			} else {
 				h.removeDeliveryRecordLocked(id, string(key))
+				if exists {
+					expired = append(expired, key)
+				}
 			}
 		}
 		h.inFlightByConsumer[id] = kept
+	}
+	h.inFlightMu.Unlock()
+	if len(expired) != 0 {
+		h.NotifyRepair(expired...)
 	}
 }
 

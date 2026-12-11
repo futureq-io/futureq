@@ -56,9 +56,7 @@ func New(
 
 	// Register all service implementations.
 	producer := handlers.NewProducerHandler(log)
-	if ledger.StandaloneReceipts != nil {
-		producer.StandalonePublishLedger = ledger
-	}
+	producer.OnPublished = hub.NotifyRepair
 	pb.RegisterFutureQProducerServer(srv, producer)
 	consumer := handlers.NewConsumerHandler(log, hub, deleter)
 	consumer.RetryLedger = ledger

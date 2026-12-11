@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/futureq-io/futureq/internal/repository"
 	"github.com/futureq-io/futureq/internal/storage"
 	"github.com/futureq-io/futureq/pkg/utils"
 	deliverypb "github.com/futureq-io/protocol/proto/go/delivery"
@@ -26,11 +27,23 @@ func TestPublishedDeliveryAtomicApplySnapshotAndAckIsolation(t *testing.T) {
 	require.NoError(t, err)
 	_, err = sm.Update([]statemachine.Entry{{Index: 1, Cmd: groupA}, {Index: 2, Cmd: groupB}, {Index: 3, Cmd: store}, {Index: 4, Cmd: ack}})
 	require.NoError(t, err)
-	state, err := ReadDeliveryState(db, key)
+	value, closer, err := db.Get(key)
+	require.NoError(t, err)
+	original, receipt, err := repository.SplitStoredEvent(value)
+	require.NoError(t, err)
+	require.Equal(t, []byte("payload"), original)
+	state, err := UnmarshalDeliveryState(receipt)
+	require.NoError(t, closer.Close())
 	require.NoError(t, err)
 	require.True(t, state.PublishBound)
 	require.False(t, state.Needs("g:s:a"))
 	require.True(t, state.Needs("g:s:b"))
+	require.NoError(t, db.Scan(&storage.IterOptions{
+		LowerBound: []byte("metadata/delivery/"), UpperBound: []byte("metadata/delivery0"),
+	}, func(_, _ []byte) error {
+		t.Fatal("publish wrote a separate delivery receipt")
+		return nil
+	}))
 	groups, err := ReadSubscriptionRecipients(db, "orders")
 	require.NoError(t, err)
 	require.Equal(t, []string{"g:s:a", "g:s:b"}, groups)
