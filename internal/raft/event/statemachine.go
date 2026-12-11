@@ -42,6 +42,8 @@ type EventStateMachine struct {
 	OnCompletedAttempts func([]CompletedAttempt)
 	// OnSnapshotRecovered reconciles local delivery state with restored receipts.
 	OnSnapshotRecovered func() error
+	// OnSnapshotRecovery fences delivery from the start of recovery until it succeeds.
+	OnSnapshotRecovery func(restoring bool)
 }
 
 // NewEventStateMachineFactory returns the factory function that Dragonboat
@@ -51,6 +53,10 @@ func NewEventStateMachineFactory(db storage.DB, repo *repository.EventRepository
 }
 
 func NewEventStateMachineFactoryWithCallbacks(db storage.DB, repo *repository.EventRepository, onDeleteKeys func(keys [][]byte), onCompletedAttempts func([]CompletedAttempt), onSnapshotRecovered func() error, logger *zap.Logger) func(uint64, uint64) statemachine.IOnDiskStateMachine {
+	return NewEventStateMachineFactoryWithRecovery(db, repo, onDeleteKeys, onCompletedAttempts, onSnapshotRecovered, nil, logger)
+}
+
+func NewEventStateMachineFactoryWithRecovery(db storage.DB, repo *repository.EventRepository, onDeleteKeys func(keys [][]byte), onCompletedAttempts func([]CompletedAttempt), onSnapshotRecovered func() error, onSnapshotRecovery func(bool), logger *zap.Logger) func(uint64, uint64) statemachine.IOnDiskStateMachine {
 	return func(clusterID uint64, nodeID uint64) statemachine.IOnDiskStateMachine {
 		return &EventStateMachine{
 			clusterID:           clusterID,
@@ -61,6 +67,7 @@ func NewEventStateMachineFactoryWithCallbacks(db storage.DB, repo *repository.Ev
 			OnDeleteKeys:        onDeleteKeys,
 			OnCompletedAttempts: onCompletedAttempts,
 			OnSnapshotRecovered: onSnapshotRecovered,
+			OnSnapshotRecovery:  onSnapshotRecovery,
 		}
 	}
 }
@@ -355,6 +362,9 @@ func (s *EventStateMachine) RecoverFromSnapshot(r io.Reader, stopc <-chan struct
 	// If recovery fails after clearing the database, catalog reads must still
 	// fail until a complete snapshot has been restored.
 	s.recoveryPending = true
+	if s.OnSnapshotRecovery != nil {
+		s.OnSnapshotRecovery(true)
+	}
 	events := storage.EventCacheFor(s.db)
 	if events != nil {
 		events.SetRestoring(true)
@@ -435,6 +445,9 @@ func (s *EventStateMachine) RecoverFromSnapshot(r io.Reader, stopc <-chan struct
 	s.recoveryPending = false
 	if events != nil {
 		events.SetRestoring(false)
+	}
+	if s.OnSnapshotRecovery != nil {
+		s.OnSnapshotRecovery(false)
 	}
 
 	return nil

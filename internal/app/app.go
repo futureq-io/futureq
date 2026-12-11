@@ -169,7 +169,7 @@ func (a *App) OpenRaft() error {
 
 // StartRaft starts the metadata and event replicas after OpenRaft and
 // WithRepositories. join applies to replicas without a local bootstrap record.
-func (a *App) StartRaft(join bool, onDeleteKeys func(keys [][]byte), onCompletedAttempts func([]raft.CompletedAttempt), onSnapshotRecovered func() error) error {
+func (a *App) StartRaft(join bool, onDeleteKeys func(keys [][]byte), onCompletedAttempts func([]raft.CompletedAttempt), onSnapshotRecovered func() error, onSnapshotRecovery func(bool)) error {
 	cfg := a.cfg
 	nh, metadataSvc := a.NodeHost, a.MetadataSvc
 
@@ -231,8 +231,8 @@ func (a *App) StartRaft(join bool, onDeleteKeys func(keys [][]byte), onCompleted
 
 	// Pass the fully-initialised EventRepository so the state machine uses the
 	// same monotonic ID counter and key schema as the standalone write path.
-	eventFactory := raft.NewEventStateMachineFactoryWithCallbacks(
-		a.DB, a.Repositories.Events, onDeleteKeys, onCompletedAttempts, onSnapshotRecovered, a.Logger,
+	eventFactory := raft.NewEventStateMachineFactoryWithRecovery(
+		a.DB, a.Repositories.Events, onDeleteKeys, onCompletedAttempts, onSnapshotRecovered, onSnapshotRecovery, a.Logger,
 	)
 	eventMembers, joinEvent := bootstrap(eventRC.ShardID)
 	if err := nh.StartOnDiskReplica(eventMembers, joinEvent, eventFactory, eventRC); err != nil {

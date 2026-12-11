@@ -463,11 +463,18 @@ func (d *Dispatcher) deliverChunk(chunk deliveryChunk, states map[string]*raft.D
 			break
 		}
 		var sentTo []string
+		var ttlDeadline int64
+		if msg.GetTtlMs() > 0 {
+			ttlDeadline = msg.GetEnqueuedAtUnixMs() + msg.GetTtlMs()
+		}
+		var event *queuedEvent
+		if version != nil || ttlDeadline != 0 {
+			event = &queuedEvent{version: version, ttlDeadline: ttlDeadline}
+		}
 		if events == nil {
-			sentTo = d.hub.DispatchPrepared(chunk.topic, queued, item.Key, manifest)
+			sentTo = d.hub.dispatchPrepared(chunk.topic, queued, item.Key, manifest, event)
 		} else {
 			events.WithCurrent(item.Key, version, func() {
-				event := &queuedEvent{cache: events, db: d.db, version: version}
 				sentTo = d.hub.dispatchPrepared(chunk.topic, queued, item.Key, manifest, event)
 			})
 		}

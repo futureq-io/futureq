@@ -551,10 +551,83 @@ func (s *PublishedDeliverySuite) TestPublishedBufferedSendRechecksOnlyItsRecipie
 	observed := &publishedReceiptReadDB{DB: d.db}
 	d.db, ledger.db = observed, observed
 	s.Require().Equal(1, d.dispatchAll())
-	s.Require().NoError(ledger.Acknowledge([]raft.DeliveryAck{{Key: key, Recipient: "g:a"}}))
-	s.Require().False(d.hub.BeginSend("worker-a", <-a), "a committed ACK fences a buffered delivery")
+	acks := []raft.DeliveryAck{{Key: key, Recipient: "g:a"}}
+	s.Require().NoError(ledger.Acknowledge(acks))
+	d.hub.RemoveAcknowledgedBatch(acks)
+	s.Require().False(d.hub.BeginSend("worker-a", <-a), "ACK cleanup removes the reservation")
 	s.Require().True(d.hub.BeginSend("worker-b", <-b), "another recipient still needs the event")
 	s.Require().Zero(observed.reads)
+}
+
+func (s *PublishedDeliverySuite) TestBufferedSendUsesLiveReservation() {
+	for _, mode := range []string{"evicted", "deleted", "expired", "snapshot", "failed-snapshot"} {
+		s.Run(mode, func() {
+			d, _ := newPreloadTest(&s.Suite, "pebble")
+			d.PrepareBatch = nil
+			d.PublishedReceipts = true
+			if mode == "evicted" {
+				storage.ConfigureEventCache(d.db, 1)
+			}
+			messages := make(chan *pb.QueueMessage, 1)
+			d.hub.Register("local", "orders", "workers", messages)
+			now := time.Now().UnixMilli()
+			enqueued := now - 1000
+			const ttl = 60_000
+			value, err := proto.Marshal(&storagepb.StoredMessage{Topic: "orders", Payload: []byte("payload"), EnqueuedAtUnixMs: enqueued, TtlMs: ttl})
+			s.Require().NoError(err)
+			receipt, err := raft.MarshalPublishReceipt(0, []string{"g:workers"})
+			s.Require().NoError(err)
+			stored, err := repository.EncodeStoredEvent(value, receipt)
+			s.Require().NoError(err)
+			key := utils.EventKey(utils.CalculateBucket(enqueued, d.TimeBucket), utils.TopicHash("orders"), 1)
+			batch := d.db.NewBatch()
+			s.Require().NoError(batch.Set(key, stored))
+			s.Require().NoError(batch.Commit(storage.Sync))
+			s.Require().NoError(batch.Close())
+			observed := &publishedReceiptReadDB{DB: d.db}
+			d.db = observed
+			s.Require().Equal(1, d.dispatchAll())
+			s.Require().Len(messages, 1)
+			msg := <-messages
+
+			switch mode {
+			case "evicted":
+				other := putPipelineEvent(&s.Suite, d, "unrelated", 2, enqueued)
+				cache := storage.EventCacheFor(observed.DB)
+				_, _, _, err := cache.Load(observed.DB, other)
+				s.Require().NoError(err)
+				s.Require().Nil(cache.Lookup(key))
+			case "deleted":
+				d.deleter.OnDelete = func(key []byte) { d.hub.RemoveDeletedBatch([][]byte{key}) }
+				d.deleter.MarkDeleted(key)
+				d.deleter.flush()
+				s.Require().False(d.hub.HasInFlightForConsumer("local", key))
+			case "expired":
+				d.hub.inFlightMu.Lock()
+				record := d.hub.deliveryRecords["local"][string(key)]
+				deadline := record.ttlDeadline
+				record.ttlDeadline = now
+				d.hub.deliveryRecords["local"][string(key)] = record
+				d.hub.inFlightMu.Unlock()
+				s.Require().Equal(enqueued+ttl, deadline)
+			case "snapshot", "failed-snapshot":
+				repo, err := repository.NewEventRepository(observed.DB, zap.NewNop(), d.TimeBucket)
+				s.Require().NoError(err)
+				sm := raft.NewEventStateMachineFactoryWithRecovery(observed.DB, repo, nil, nil, nil, d.hub.SetEventSnapshotRecovery, zap.NewNop())(1, 1)
+				if mode == "snapshot" {
+					s.Require().NoError(sm.RecoverFromSnapshot(bytes.NewReader(nil), nil))
+					s.Require().True(d.hub.DeliveryPermitted())
+				} else {
+					s.Require().Error(sm.RecoverFromSnapshot(bytes.NewReader([]byte{1}), nil))
+					s.Require().False(d.hub.DeliveryPermitted())
+				}
+			}
+
+			reads := observed.reads
+			s.Require().Equal(mode == "evicted", d.hub.BeginSend("local", msg))
+			s.Require().Equal(reads, observed.reads, "send authorization does not read the event")
+		})
+	}
 }
 
 func (s *PublishedDeliverySuite) TestPublishedDispatchReportsReceiptReadFailureAndContinues() {

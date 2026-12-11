@@ -188,21 +188,22 @@ type groupDeliveryKey struct {
 }
 
 type queuedEvent struct {
-	cache   *storage.EventCache
-	db      storage.DB
-	version *storage.EventVersion
+	version     *storage.EventVersion
+	ttlDeadline int64
 }
 
 type deliveryRecord struct {
-	event      *queuedEvent
-	message    *pb.QueueMessage
-	topic      string
-	group      string
-	expires    time.Time
-	epoch      uint64
-	sending    bool // true only after the sender authorizes an actual stream send
-	ackPending bool // ACK received, but persistence has not completed
-	token      []byte
+	event       *queuedEvent
+	message     *pb.QueueMessage
+	topic       string
+	group       string
+	expires     time.Time
+	ttlDeadline int64
+	epoch       uint64
+	recovery    uint64
+	sending     bool // true only after the sender authorizes an actual stream send
+	ackPending  bool // ACK received, but persistence has not completed
+	token       []byte
 }
 
 // topicAssignment is immutable after publication. Local registry changes
@@ -236,6 +237,8 @@ type Hub struct {
 	registryEpoch   uint64
 	assignmentEpoch uint64
 	inFlightTimeout time.Duration
+	eventRecovery   uint64
+	eventRecovering bool
 
 	standaloneShardScans bool
 
@@ -760,10 +763,15 @@ func (h *Hub) enqueueLocked(c *ConsumerEntry, msg *pb.QueueMessage, deliveryTag 
 			records = make(map[string]deliveryRecord)
 			h.deliveryRecords[c.ID] = records
 		}
+		record := deliveryRecord{message: queued, topic: c.Topic, group: c.Group, expires: queuedAt.Add(h.inFlightTimeout), epoch: h.permitEpoch, recovery: h.eventRecovery}
 		if event != nil {
-			event.version.Retain()
+			record.ttlDeadline = event.ttlDeadline
+			if event.version != nil {
+				event.version.Retain()
+				record.event = event
+			}
 		}
-		records[reservation.key] = deliveryRecord{event: event, message: queued, topic: c.Topic, group: c.Group, expires: time.Now().Add(h.inFlightTimeout), epoch: h.permitEpoch}
+		records[reservation.key] = record
 		if reservation.group != "" {
 			h.groupInFlight[reservation] = c.ID
 		}
@@ -1183,39 +1191,13 @@ func (h *Hub) PermitNeedsRenewal(budget time.Duration) bool {
 // BeginSend validates the exact buffered pointer and authorizes the actual
 // attempt. ACKs are accepted only after this point. The in-flight drain keeps
 // rebalances safe while the network send runs outside these locks.
+// An ACK racing reservation cleanup may allow a duplicate delivery.
 func (h *Hub) BeginSend(consumerID string, msg *pb.QueueMessage) bool {
-	h.inFlightMu.Lock()
-	record := h.deliveryRecords[consumerID][string(msg.DeliveryTag)]
-	h.inFlightMu.Unlock()
-	if record.message != msg {
-		return false
-	}
-	event := record.event
-	if event == nil {
-		return h.beginSend(consumerID, msg, nil, time.Time{}, nil)
-	}
-	var allowed bool
-	if event.cache.WithCurrent(msg.DeliveryTag, event.version, func() {
-		allowed = h.beginSend(consumerID, msg, nil, time.Time{}, nil)
-	}) {
-		return allowed
-	}
-	value, version, _, err := event.cache.Load(event.db, msg.DeliveryTag)
-	if err != nil {
-		return false
-	}
-	receipt, err := raft.DeliveryStateFromEvent(value)
-	if err != nil || !receipt.Ready(metadata.DeliveryRecipient(record.group, consumerID)) {
-		return false
-	}
-	event.cache.WithCurrent(msg.DeliveryTag, version, func() {
-		allowed = h.beginSend(consumerID, msg, nil, time.Time{}, version)
-	})
-	return allowed
+	return h.beginSend(consumerID, msg, nil, time.Time{})
 }
 
 func (h *Hub) BeginRetrySend(consumerID string, msg *pb.QueueMessage, token []byte, deadline time.Time) bool {
-	return h.beginSend(consumerID, msg, token, deadline, nil)
+	return h.beginSend(consumerID, msg, token, deadline)
 }
 
 // ActivateRetrySend starts the ACK window after durable authorization.
@@ -1229,7 +1211,7 @@ func (h *Hub) ActivateRetrySend(consumerID string, msg *pb.QueueMessage, token [
 	defer h.inFlightMu.Unlock()
 	key := string(msg.DeliveryTag)
 	record, exists := h.deliveryRecords[consumerID][key]
-	if !exists || record.message != msg || !bytes.Equal(record.token, token) ||
+	if !exists || record.message != msg || record.recovery != h.eventRecovery || !bytes.Equal(record.token, token) ||
 		!time.Now().Before(record.expires) || (h.version != nil && record.epoch != h.permitEpoch) {
 		return false
 	}
@@ -1238,7 +1220,7 @@ func (h *Hub) ActivateRetrySend(consumerID string, msg *pb.QueueMessage, token [
 	return true
 }
 
-func (h *Hub) beginSend(consumerID string, msg *pb.QueueMessage, token []byte, deadline time.Time, version *storage.EventVersion) bool {
+func (h *Hub) beginSend(consumerID string, msg *pb.QueueMessage, token []byte, deadline time.Time) bool {
 	h.deliveryMu.RLock()
 	defer h.deliveryMu.RUnlock()
 	if !h.permitted() {
@@ -1247,32 +1229,29 @@ func (h *Hub) beginSend(consumerID string, msg *pb.QueueMessage, token []byte, d
 	}
 	h.inFlightMu.Lock()
 	defer h.inFlightMu.Unlock()
-	record, exists := h.deliveryRecords[consumerID][string(msg.DeliveryTag)]
-	if !exists || record.sending || record.ackPending || record.message != msg || !time.Now().Before(record.expires) || (h.version != nil && record.epoch != h.permitEpoch) {
+	key := string(msg.DeliveryTag)
+	record, exists := h.deliveryRecords[consumerID][key]
+	now := time.Now()
+	if !exists || record.sending || record.ackPending || record.message != msg ||
+		record.recovery != h.eventRecovery || !now.Before(record.expires) || (h.version != nil && record.epoch != h.permitEpoch) {
 		return false
 	}
-	if msg.MaxRetries != nil && (len(token) != raft.AttemptTokenSize || !time.Now().Before(deadline)) {
+	if msg.MaxRetries != nil && (len(token) != raft.AttemptTokenSize || !now.Before(deadline)) {
 		return false
 	}
-	if time.Now().UnixMilli() < msg.EnqueuedAtUnixMs+msg.DelayMs {
+	nowMs := now.UnixMilli()
+	if nowMs < msg.EnqueuedAtUnixMs+msg.DelayMs || (record.ttlDeadline != 0 && nowMs >= record.ttlDeadline) {
 		return false
-	}
-	if version != nil {
-		event := *record.event
-		version.Retain()
-		event.version.Release()
-		event.version = version
-		record.event = &event
 	}
 	record.sending = true
 	// The queue has its own bounded lifetime. Once a send starts, grant a full
 	// ACK window so time buffered behind another send does not shorten it.
-	record.expires = time.Now().Add(h.inFlightTimeout)
+	record.expires = now.Add(h.inFlightTimeout)
 	if len(token) != 0 {
 		record.token = token
 		record.expires = deadline
 	}
-	h.deliveryRecords[consumerID][string(msg.DeliveryTag)] = record
+	h.deliveryRecords[consumerID][key] = record
 	return true
 }
 
@@ -1545,6 +1524,9 @@ func (h *Hub) GrantDeliveryPermit(epoch uint64, readStarted time.Time) {
 // permitted requires deliveryMu to be held. Minority partitions, delayed
 // reads, and newly installed snapshots cannot keep serving stale assignments.
 func (h *Hub) permitted() bool {
+	if h.eventRecovering {
+		return false
+	}
 	if h.version == nil {
 		return true
 	}
@@ -1561,7 +1543,21 @@ func (h *Hub) CanSend(consumerID string, msg *pb.QueueMessage) bool {
 	h.inFlightMu.Lock()
 	defer h.inFlightMu.Unlock()
 	record, exists := h.deliveryRecords[consumerID][string(msg.DeliveryTag)]
-	return exists && !record.ackPending && record.message == msg && time.Now().Before(record.expires) && (h.version == nil || record.epoch == h.permitEpoch)
+	return exists && !record.ackPending && record.message == msg && record.recovery == h.eventRecovery &&
+		time.Now().Before(record.expires) && (h.version == nil || record.epoch == h.permitEpoch)
+}
+
+// SetEventSnapshotRecovery fences queued reservations across replacement of the
+// event store. Delivery can resume only after recovery succeeds.
+func (h *Hub) SetEventSnapshotRecovery(restoring bool) {
+	h.deliveryMu.Lock()
+	defer h.deliveryMu.Unlock()
+	if restoring {
+		h.eventRecovery++
+		h.assignmentEpoch++
+	}
+	h.eventRecovering = restoring
+	h.permitUntil = time.Time{}
 }
 
 // ExpireInFlight runs even while dispatch is frozen. Stalled consumers cannot

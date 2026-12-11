@@ -216,7 +216,7 @@ func startRun(cmd *cobra.Command, _ []string) {
 		if err := a.StartRaft(joining, func(keys [][]byte) {
 			ledger.RemoveRetryTransports(keys)
 			ledger.OnDelete(keys)
-		}, ledger.CompleteRetryAttempts, ledger.ReconcileRetryAttempts); err != nil {
+		}, ledger.CompleteRetryAttempts, ledger.ReconcileRetryAttempts, hub.SetEventSnapshotRecovery); err != nil {
 			logger.Fatal("failed to start raft", zap.Error(err))
 		}
 		hub.SetGroupMembership(a.MetadataSM.ConsumerGroup)
