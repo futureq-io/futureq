@@ -1,0 +1,54 @@
+{
+  "accepted": 6000000,
+  "accepted_rate": 4999.995847378449,
+  "client_queue_drops": 0,
+  "consumer_ack_errors": 0,
+  "consumer_stream_errors": 0,
+  "delay_mode_means_ms": [
+    1000,
+    2000,
+    3000,
+    4000,
+    5000,
+    6000,
+    15000
+  ],
+  "delivery_lateness": {
+    "count": 6000000,
+    "mean_ms": 3.7659851398117734,
+    "p50_ms": 4.71555,
+    "p95_ms": 10.851625,
+    "p99_ms": 12.391877
+  },
+  "drain_end": "2026-12-17T20:32:28.897991887Z",
+  "duplicates": 0,
+  "early_over_1ms": 1396964,
+  "engine": "rabbit-native",
+  "invalid_receipts": 0,
+  "lateness_over_50ms": 14714,
+  "missing": 0,
+  "offered": 6000000,
+  "offered_per_delay_mode": [
+    857666,
+    857505,
+    855239,
+    857848,
+    857194,
+    856769,
+    857779
+  ],
+  "offered_rate": 5000,
+  "publish_batch_ack": {
+    "count": 96000,
+    "mean_ms": 4.238357775760392,
+    "p50_ms": 3.709125,
+    "p95_ms": 6.319708,
+    "p99_ms": 11.0915
+  },
+  "publish_end": "2026-12-17T20:32:09.489388753Z",
+  "publish_error_batches": 0,
+  "publish_start": "2026-12-17T20:12:09.52224446Z",
+  "received_unique": 6000000,
+  "unconfirmed": 0,
+  "unconfirmed_deliveries": 0
+}

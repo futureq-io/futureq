@@ -1,0 +1,56 @@
+{
+  "accepted": 30036125,
+  "accepted_rate": 24870.512189062134,
+  "client_queue_drops": 53963875,
+  "consumer_ack_errors": 0,
+  "consumer_stream_errors": 0,
+  "delay_mode_means_ms": [
+    1000,
+    2000,
+    3000,
+    4000,
+    5000,
+    6000,
+    15000
+  ],
+  "delivery_lateness": {
+    "count": 30036125,
+    "max_ms": 2062.094,
+    "mean_ms": 273.4661769624588,
+    "p50_ms": 39.01,
+    "p95_ms": 979.5,
+    "p99_ms": 1234
+  },
+  "drain_end": "2026-12-23T16:16:01.447014461Z",
+  "duplicates": 0,
+  "early_over_1ms": 49093,
+  "engine": "rabbit-native",
+  "invalid_receipts": 0,
+  "lateness_over_50ms": 14445094,
+  "missing": 0,
+  "offered": 84000000,
+  "offered_per_delay_mode": [
+    12001750,
+    11997285,
+    12001963,
+    12000060,
+    11998287,
+    11998086,
+    12002569
+  ],
+  "offered_rate": 70000,
+  "publish_batch_ack": {
+    "count": 34327,
+    "mean_ms": 140.69516795857535,
+    "p50_ms": 110.127792,
+    "p95_ms": 307.650167,
+    "p99_ms": 513.428459
+  },
+  "publish_end": "2026-12-23T16:15:41.225501924Z",
+  "publish_error_batches": 0,
+  "publish_start": "2026-12-23T15:55:33.551142878Z",
+  "received_unique": 30036125,
+  "sample_stride": 1024,
+  "unconfirmed": 0,
+  "unconfirmed_deliveries": 0
+}

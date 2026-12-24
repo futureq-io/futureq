@@ -1,0 +1,7 @@
+{
+  "followers": [
+    "futureq-bench-0:8443",
+    "futureq-bench-2:8443"
+  ],
+  "leader": "futureq-bench-1:8443"
+}

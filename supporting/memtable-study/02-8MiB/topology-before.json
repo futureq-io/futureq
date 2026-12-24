@@ -1,0 +1,4 @@
+{
+  "standalone": true,
+  "broker": "futureq-bench-0:8443"
+}

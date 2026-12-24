@@ -1,0 +1,12 @@
+{
+  "revision": "f63e09244486883a2698946d2082a9664c2626d9",
+  "ref": "f63e09244486883a2698946d2082a9664c2626d9",
+  "working_tree_files": [],
+  "architecture": "linux/arm64",
+  "sdk": "/path/to/go-sdk",
+  "sdk_source_sha256": "2dfeb3cb7afbfec810f94857faa4d39dafa765036d9174f33a0ce2562452ffc6",
+  "client_source_sha256": "0e860d5c893d8fe87f67ff48dbcfdb8543f83a6bb5102bcc9fe35ad828332159",
+  "broker_sha256": "a4211069abae46efbb72cf1458e6a389a6aa5a994e43eed2699cf1f6ef9381da",
+  "client_sha256": "cc5895faf1b39e8c642dd1dc7e7b6ddc25980899dd53c30e8ed2f963ceb4b806",
+  "image_id": "sha256:b91b7e8468d733ab7ac113123887381d6445eab48309267bead0eb5aae8babc8"
+}

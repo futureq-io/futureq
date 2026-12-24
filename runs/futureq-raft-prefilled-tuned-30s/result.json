@@ -1,0 +1,362 @@
+{
+  "accepted_rate_rps": 4999.762793753895,
+  "backlog_accepted_at_consumer_start": 150000,
+  "backlog_due_at_consumer_start_lower_bound": 150000,
+  "base_rate_rps": 5000,
+  "burst_rate_rps": 5000,
+  "burst_ticks": 0,
+  "bursts_enabled": false,
+  "clock_calibration": {
+    "futureq-bench-0:8443": {
+      "offset_lower_ms": -3.106201171875,
+      "offset_upper_ms": 0.109130859375,
+      "uncertainty_ms": 1.607666015625,
+      "samples": 150000,
+      "valid": true
+    }
+  },
+  "clock_method": "intersection of leader enqueue between client publish-send-start and broker-ACK-receipt, including 1ms timestamp quantization; publishing broker minus runner offset; empty intersections or uncertainty over configured limit invalidate SLA assessment",
+  "clock_valid": true,
+  "consume_from_leader": false,
+  "consumer_ack_abandoned": 0,
+  "consumer_ack_enqueue_wait_ms": {
+    "count": 150000,
+    "mean_ms": 0.00023956920666655642,
+    "p50_ms": 0.000125,
+    "p95_ms": 0.000625,
+    "p99_ms": 0.000875,
+    "max_ms": 1.061084
+  },
+  "consumer_ack_pending_at_exit": 0,
+  "consumer_ack_queue_capacity_per_stream": 512,
+  "consumer_ack_queue_peak_per_stream": 114,
+  "consumer_ack_send_failures": 0,
+  "consumer_ack_send_ms": {
+    "count": 150000,
+    "mean_ms": 0.001002707546666386,
+    "p50_ms": 0.000625,
+    "p95_ms": 0.00175,
+    "p99_ms": 0.003584,
+    "max_ms": 1.541708
+  },
+  "consumer_ack_sent": 150000,
+  "consumer_connections": 32,
+  "consumer_deliveries": {
+    "futureq-bench-1:8443": 74789,
+    "futureq-bench-2:8443": 75211
+  },
+  "consumer_reconnects": 0,
+  "consumer_start_at": "2026-12-23T12:11:26.904128097Z",
+  "consumer_stream_errors": 0,
+  "consumer_stream_events": null,
+  "consumer_targets": [
+    "futureq-bench-1:8443",
+    "futureq-bench-2:8443"
+  ],
+  "consumers_per_broker": 16,
+  "consumers_per_follower": 16,
+  "consumers_ready_at": "2026-12-23T12:11:26.918737139Z",
+  "deadline_ms": 50,
+  "deadline_violations": 150000,
+  "delivery_after_eligible_ms": {
+    "count": 150000,
+    "mean_ms": 870.7847404313151,
+    "p50_ms": 872.00048828125,
+    "p95_ms": 1407.52783203125,
+    "p99_ms": 1448.590576171875,
+    "max_ms": 1479.886962890625
+  },
+  "drain_received_rps": 98518.72175899266,
+  "drain_seconds": 1.52255325,
+  "drain_started_at": "2026-12-23T12:11:26.904128097Z",
+  "drain_stopped_at": "2026-12-23T12:11:28.427406583Z",
+  "duplicates": 0,
+  "early": 0,
+  "elapsed_publish_seconds": 30.001423305,
+  "follower_deliveries": {
+    "futureq-bench-1:8443": 74789,
+    "futureq-bench-2:8443": 75211
+  },
+  "followers": [
+    "futureq-bench-1:8443",
+    "futureq-bench-2:8443"
+  ],
+  "invalid": 0,
+  "lateness_ms": {
+    "count": 150000,
+    "mean_ms": 35767.708434962566,
+    "p50_ms": 35784.871826171875,
+    "p95_ms": 50377.58203125,
+    "p99_ms": 52882.4248046875,
+    "max_ms": 54552.11572265625
+  },
+  "leader": "futureq-bench-0:8443",
+  "max_lateness_upper_bound_ms": 54553.723388671875,
+  "missing": 0,
+  "missing_ids": [],
+  "modes": [
+    {
+      "actual_ms": {
+        "count": 21450,
+        "mean_ms": 40793.662518950776,
+        "p50_ms": 40788.0224609375,
+        "p95_ms": 53954.58447265625,
+        "p99_ms": 55072.544677734375,
+        "max_ms": 55372.65966796875
+      },
+      "definite_deadline_violations": 21450,
+      "lateness_ms": {
+        "count": 21450,
+        "mean_ms": 39792.341726409984,
+        "p50_ms": 39802.712158203125,
+        "p95_ms": 52945.32666015625,
+        "p99_ms": 54084.445068359375,
+        "max_ms": 54552.11572265625
+      },
+      "missing": 0,
+      "requested_ms": {
+        "count": 21450,
+        "mean_ms": 1001.3207925407926,
+        "p50_ms": 1001,
+        "p95_ms": 1164,
+        "p99_ms": 1232,
+        "max_ms": 1439
+      },
+      "sent": 21450,
+      "target_ms": 1000
+    },
+    {
+      "actual_ms": {
+        "count": 21550,
+        "mean_ms": 40841.699130043686,
+        "p50_ms": 40768.118896484375,
+        "p95_ms": 53872.77880859375,
+        "p99_ms": 55110.6064453125,
+        "max_ms": 55377.895751953125
+      },
+      "definite_deadline_violations": 21550,
+      "lateness_ms": {
+        "count": 21550,
+        "mean_ms": 38842.401821458996,
+        "p50_ms": 38797.150146484375,
+        "p95_ms": 51849.3359375,
+        "p99_ms": 53109.754638671875,
+        "max_ms": 53862.408447265625
+      },
+      "missing": 0,
+      "requested_ms": {
+        "count": 21550,
+        "mean_ms": 1999.2973085846868,
+        "p50_ms": 1999,
+        "p95_ms": 2327,
+        "p99_ms": 2470,
+        "max_ms": 2859
+      },
+      "sent": 21550,
+      "target_ms": 2000
+    },
+    {
+      "actual_ms": {
+        "count": 21331,
+        "mean_ms": 40812.16862850539,
+        "p50_ms": 40798.7783203125,
+        "p95_ms": 53916.635498046875,
+        "p99_ms": 55121.64111328125,
+        "max_ms": 55382.222412109375
+      },
+      "definite_deadline_violations": 21331,
+      "lateness_ms": {
+        "count": 21331,
+        "mean_ms": 37810.101402402535,
+        "p50_ms": 37811.619873046875,
+        "p95_ms": 50910.496826171875,
+        "p99_ms": 52143.176513671875,
+        "max_ms": 53023.0361328125
+      },
+      "missing": 0,
+      "requested_ms": {
+        "count": 21331,
+        "mean_ms": 3002.067226102855,
+        "p50_ms": 2999,
+        "p95_ms": 3496,
+        "p99_ms": 3714,
+        "max_ms": 4155
+      },
+      "sent": 21331,
+      "target_ms": 3000
+    },
+    {
+      "actual_ms": {
+        "count": 21495,
+        "mean_ms": 40794.08518862035,
+        "p50_ms": 40773.08544921875,
+        "p95_ms": 53931.3916015625,
+        "p99_ms": 55095.8984375,
+        "max_ms": 55429.336181640625
+      },
+      "definite_deadline_violations": 21495,
+      "lateness_ms": {
+        "count": 21495,
+        "mean_ms": 36791.555949262365,
+        "p50_ms": 36770.971435546875,
+        "p95_ms": 49919.91259765625,
+        "p99_ms": 51181.2998046875,
+        "max_ms": 52287.754638671875
+      },
+      "missing": 0,
+      "requested_ms": {
+        "count": 21495,
+        "mean_ms": 4002.5292393579903,
+        "p50_ms": 4003,
+        "p95_ms": 4655,
+        "p99_ms": 4960,
+        "max_ms": 5607
+      },
+      "sent": 21495,
+      "target_ms": 4000
+    },
+    {
+      "actual_ms": {
+        "count": 21358,
+        "mean_ms": 40946.28539082298,
+        "p50_ms": 40987.54833984375,
+        "p95_ms": 53914.395751953125,
+        "p99_ms": 55126.51123046875,
+        "max_ms": 55474.144287109375
+      },
+      "definite_deadline_violations": 21358,
+      "lateness_ms": {
+        "count": 21358,
+        "mean_ms": 35949.18275949046,
+        "p50_ms": 35997.49169921875,
+        "p95_ms": 48932.929931640625,
+        "p99_ms": 50230.841552734375,
+        "max_ms": 51541.65673828125
+      },
+      "missing": 0,
+      "requested_ms": {
+        "count": 21358,
+        "mean_ms": 4997.102631332522,
+        "p50_ms": 4995,
+        "p95_ms": 5817,
+        "p99_ms": 6182,
+        "max_ms": 7027
+      },
+      "sent": 21358,
+      "target_ms": 5000
+    },
+    {
+      "actual_ms": {
+        "count": 21592,
+        "mean_ms": 40901.76425532722,
+        "p50_ms": 40899.27734375,
+        "p95_ms": 53971.70361328125,
+        "p99_ms": 55151.622802734375,
+        "max_ms": 55492.131103515625
+      },
+      "definite_deadline_violations": 21592,
+      "lateness_ms": {
+        "count": 21592,
+        "mean_ms": 34906.62582442689,
+        "p50_ms": 34961.614501953125,
+        "p95_ms": 47983.646484375,
+        "p99_ms": 49347.270263671875,
+        "max_ms": 51052.223876953125
+      },
+      "missing": 0,
+      "requested_ms": {
+        "count": 21592,
+        "mean_ms": 5995.138430900333,
+        "p50_ms": 5992,
+        "p95_ms": 6978,
+        "p99_ms": 7380,
+        "max_ms": 8242
+      },
+      "sent": 21592,
+      "target_ms": 6000
+    },
+    {
+      "actual_ms": {
+        "count": 21224,
+        "mean_ms": 41178.506532142084,
+        "p50_ms": 41279.955810546875,
+        "p95_ms": 54337.29638671875,
+        "p99_ms": 55413.663330078125,
+        "max_ms": 55931.263671875
+      },
+      "definite_deadline_violations": 21224,
+      "lateness_ms": {
+        "count": 21224,
+        "mean_ms": 26182.081494448907,
+        "p50_ms": 26385.618408203125,
+        "p95_ms": 39429.93212890625,
+        "p99_ms": 41364.003662109375,
+        "max_ms": 44604.05908203125
+      },
+      "missing": 0,
+      "requested_ms": {
+        "count": 21224,
+        "mean_ms": 14996.425037693178,
+        "p50_ms": 14998,
+        "p95_ms": 17478,
+        "p99_ms": 18542,
+        "max_ms": 21430
+      },
+      "sent": 21224,
+      "target_ms": 15000
+    }
+  ],
+  "observed_unacknowledged": 0,
+  "offer_queue_drops": 0,
+  "offered": 150000,
+  "offered_rate_rps": 5000,
+  "passed": false,
+  "possible_deadline_violations": 0,
+  "prefill": true,
+  "prefill_hold_seconds": 25,
+  "producer_connections": 4,
+  "publish_ack_ms": {
+    "count": 2400,
+    "mean_ms": 15.350005833333338,
+    "p50_ms": 15.509,
+    "p95_ms": 22.572,
+    "p99_ms": 24.613,
+    "max_ms": 38.263
+  },
+  "publish_batches": 2400,
+  "publish_duration_seconds": 30,
+  "publish_errors": 0,
+  "publish_started_at": "2026-12-23T12:10:31.902048377Z",
+  "publish_stopped_at": "2026-12-23T12:11:01.903458002Z",
+  "raw_samples_file": "/artifacts/samples.jsonl",
+  "receipt_from_consumer_start_ms": {
+    "count": 150000,
+    "mean_ms": 870.7847404313151,
+    "p50_ms": 872.00048828125,
+    "p95_ms": 1407.52783203125,
+    "p99_ms": 1448.590576171875,
+    "max_ms": 1479.886962890625
+  },
+  "received_unique": 150000,
+  "rng_seed": 42,
+  "sent": 150000,
+  "standalone": false,
+  "sustained": true,
+  "topic": "cluster3-cachegone10k-b10d0f45",
+  "topology_deviations": 0,
+  "topology_events": null,
+  "topology_poll_count": 565,
+  "topology_poll_duration_ms": {
+    "count": 565,
+    "mean_ms": 3.445633704424778,
+    "p50_ms": 3.431667,
+    "p95_ms": 5.4435,
+    "p99_ms": 10.06175,
+    "max_ms": 15.897542
+  },
+  "topology_poll_enabled": true,
+  "topology_poll_errors": 0,
+  "topology_poll_interval_ms": 100,
+  "topology_poll_timeout_ms": 1000,
+  "uncertain_early": 0
+}

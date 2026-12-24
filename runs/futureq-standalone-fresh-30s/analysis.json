@@ -1,0 +1,118 @@
+{
+  "delivery_p99_under_50ms": true,
+  "cluster_mean_publish_cpu_cores": null,
+  "raw_counts_verified": true,
+  "followers": {
+    "futureq-bench-0:8443": {
+      "count": 150000,
+      "mean_ms": 0.2822522184244792,
+      "p50_ms": -0.015625,
+      "p95_ms": 1.475830078125,
+      "p99_ms": 2.405517578125
+    }
+  },
+  "resources": {
+    "futureq-bench-0": {
+      "publish": {
+        "coverage_seconds": 25.44500494003296,
+        "mean_cores": 2.2453009592509043,
+        "gc_cycles_per_second": 1.8471208832840227,
+        "cpu_throttled_seconds": 0.0
+      },
+      "drain": {
+        "coverage_seconds": 15.268196105957031,
+        "mean_cores": 1.83138419273318,
+        "gc_cycles_per_second": 0.1964868658472052,
+        "cpu_throttled_seconds": 0.0
+      },
+      "memory_peak_mib": 332.98828125,
+      "memory_events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+      },
+      "stage_metrics": {
+        "futureq_delivery_collection_duration_ms{path=\"due_scan\"}": {
+          "mean": 0.5277125432150596,
+          "count": 133634.0
+        },
+        "futureq_delivery_collection_duration_ms{path=\"preload_ready\"}": {
+          "mean": 0.0021430213980593777,
+          "count": 299186.0
+        },
+        "futureq_delivery_collection_duration_ms{path=\"preload_scan\"}": {
+          "mean": 0.21089216415547335,
+          "count": 126368.0
+        },
+        "futureq_delivery_latency_ms{topic=\"cluster3-cachegone10k-b10d0f45\"}": {
+          "mean": 5127.423226666667,
+          "count": 150000.0
+        },
+        "futureq_delivery_overhead_ms{topic=\"cluster3-cachegone10k-b10d0f45\"}": {
+          "mean": 0.13041333333333333,
+          "count": 150000.0
+        },
+        "futureq_delivery_prepare_duration_ms{unit=\"ack_apply\"}": {
+          "mean": 0.20518011677282397,
+          "count": 942.0
+        },
+        "futureq_delivery_prepare_duration_ms{unit=\"ack_commit\"}": {
+          "mean": 0.1437842717622083,
+          "count": 942.0
+        },
+        "futureq_delivery_prepare_duration_ms{unit=\"ack_lock_wait\"}": {
+          "mean": 0.009260167728237826,
+          "count": 942.0
+        },
+        "futureq_delivery_prepare_duration_ms{unit=\"batch\"}": {
+          "mean": 0.00232255516054402,
+          "count": 35442.0
+        },
+        "futureq_delivery_prepare_duration_ms{unit=\"prepare_apply\"}": {
+          "mean": 0.2386638695652174,
+          "count": 46.0
+        },
+        "futureq_delivery_prepare_duration_ms{unit=\"prepare_commit\"}": {
+          "mean": 9.067216543478258,
+          "count": 46.0
+        },
+        "futureq_delivery_prepare_duration_ms{unit=\"prepare_lock_wait\"}": {
+          "mean": 121.87310804347823,
+          "count": 46.0
+        },
+        "futureq_delivery_scan_duration_ms": {
+          "mean": 0.1749170600942431,
+          "count": 559188.0
+        },
+        "futureq_delivery_send_lateness_ms{topic=\"cluster3-cachegone10k-b10d0f45\"}": {
+          "mean": 0.6036523209635417,
+          "count": 150000.0
+        },
+        "futureq_delivery_sender_enqueue_lateness_ms{topic=\"cluster3-cachegone10k-b10d0f45\"}": {
+          "mean": 0.5312173486328124,
+          "count": 150000.0
+        },
+        "futureq_dispatch_pass_duration_ms": {
+          "mean": 0.17728762485187405,
+          "count": 35442.0
+        },
+        "futureq_publish_batch_size{topic=\"cluster3-cachegone10k-b10d0f45|\"}": {
+          "mean": 62.5,
+          "count": 2400.0
+        },
+        "futureq_publish_latency_ms{ack_level=\"ACK_LEVEL_QUORUM\",topic=\"cluster3-cachegone10k-b10d0f45|\"}": {
+          "mean": 8.209583333333333,
+          "count": 2400.0
+        }
+      },
+      "candidate_counts": {
+        "futureq_delivery_candidates_total{source=\"preload\"}": 150001.0,
+        "futureq_delivery_candidates_total{source=\"scan\"}": 6393.0
+      }
+    }
+  },
+  "observation_errors": 0
+}

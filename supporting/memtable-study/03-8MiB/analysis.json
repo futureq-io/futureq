@@ -1,0 +1,118 @@
+{
+  "delivery_p99_under_50ms": false,
+  "cluster_mean_publish_cpu_cores": null,
+  "raw_counts_verified": true,
+  "followers": {
+    "futureq-bench-0:8443": {
+      "count": 2250000,
+      "mean_ms": 37.07926951822917,
+      "p50_ms": 2.1959228515625,
+      "p95_ms": 168.6583251953125,
+      "p99_ms": 198.7965087890625
+    }
+  },
+  "resources": {
+    "futureq-bench-0": {
+      "publish": {
+        "coverage_seconds": 44.695096015930176,
+        "mean_cores": 2.725118343108344,
+        "gc_cycles_per_second": 3.9377921894892065,
+        "cpu_throttled_seconds": 0.0
+      },
+      "drain": {
+        "coverage_seconds": 19.591879844665527,
+        "mean_cores": 1.8856193633740963,
+        "gc_cycles_per_second": 1.3781219675738035,
+        "cpu_throttled_seconds": 0.0
+      },
+      "memory_peak_mib": 439.328125,
+      "memory_events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+      },
+      "stage_metrics": {
+        "futureq_delivery_collection_duration_ms{path=\"due_scan\"}": {
+          "mean": 0.5861347070358265,
+          "count": 164713.0
+        },
+        "futureq_delivery_collection_duration_ms{path=\"preload_ready\"}": {
+          "mean": 0.044367256379070755,
+          "count": 240004.0
+        },
+        "futureq_delivery_collection_duration_ms{path=\"preload_scan\"}": {
+          "mean": 0.3184777449633025,
+          "count": 170995.0
+        },
+        "futureq_delivery_latency_ms{topic=\"cluster3-cachegone10k-b10d0f45\"}": {
+          "mean": 5179.016160444445,
+          "count": 2250000.0
+        },
+        "futureq_delivery_overhead_ms{topic=\"cluster3-cachegone10k-b10d0f45\"}": {
+          "mean": 35.31142444444444,
+          "count": 2250000.0
+        },
+        "futureq_delivery_prepare_duration_ms{unit=\"ack_apply\"}": {
+          "mean": 2.797624590125395,
+          "count": 1276.0
+        },
+        "futureq_delivery_prepare_duration_ms{unit=\"ack_commit\"}": {
+          "mean": 1.3215285235109717,
+          "count": 1276.0
+        },
+        "futureq_delivery_prepare_duration_ms{unit=\"ack_lock_wait\"}": {
+          "mean": 0.04516041222570505,
+          "count": 1276.0
+        },
+        "futureq_delivery_prepare_duration_ms{unit=\"batch\"}": {
+          "mean": 0.006636339477689408,
+          "count": 41393.0
+        },
+        "futureq_delivery_prepare_duration_ms{unit=\"prepare_apply\"}": {
+          "mean": 0.2522049591836734,
+          "count": 49.0
+        },
+        "futureq_delivery_prepare_duration_ms{unit=\"prepare_commit\"}": {
+          "mean": 9.506072224489793,
+          "count": 49.0
+        },
+        "futureq_delivery_prepare_duration_ms{unit=\"prepare_lock_wait\"}": {
+          "mean": 116.96537422448978,
+          "count": 49.0
+        },
+        "futureq_delivery_scan_duration_ms": {
+          "mean": 0.2807834941775141,
+          "count": 575712.0
+        },
+        "futureq_delivery_send_lateness_ms{topic=\"cluster3-cachegone10k-b10d0f45\"}": {
+          "mean": 37.407585612738714,
+          "count": 2250000.0
+        },
+        "futureq_delivery_sender_enqueue_lateness_ms{topic=\"cluster3-cachegone10k-b10d0f45\"}": {
+          "mean": 37.18857125043403,
+          "count": 2250000.0
+        },
+        "futureq_dispatch_pass_duration_ms": {
+          "mean": 0.9773932790568428,
+          "count": 41393.0
+        },
+        "futureq_publish_batch_size{topic=\"cluster3-cachegone10k-b10d0f45|\"}": {
+          "mean": 625.0,
+          "count": 3600.0
+        },
+        "futureq_publish_latency_ms{ack_level=\"ACK_LEVEL_QUORUM\",topic=\"cluster3-cachegone10k-b10d0f45|\"}": {
+          "mean": 9.177222222222222,
+          "count": 3600.0
+        }
+      },
+      "candidate_counts": {
+        "futureq_delivery_candidates_total{source=\"preload\"}": 2250000.0,
+        "futureq_delivery_candidates_total{source=\"scan\"}": 3162.0
+      }
+    }
+  },
+  "observation_errors": 0
+}

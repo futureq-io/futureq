@@ -1,0 +1,1 @@
+{"consumer_protocol":"AMQP 0-9-1","durable":true,"persistent_messages":true,"prefetch_per_consumer":512,"publisher_confirmations":true,"publisher_protocol":"AMQP 1.0","queue":"futureq-compare","queue_arguments":{"x-queue-type":"quorum","x-quorum-initial-group-size":1},"schedule_annotation":"x-opt-delivery-time"}

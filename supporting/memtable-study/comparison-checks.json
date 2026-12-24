@@ -1,0 +1,54 @@
+{
+  "01-128MiB": {
+    "standalone": true,
+    "sustained": true,
+    "valid_clock": true,
+    "all_offered_accepted_received": true,
+    "no_duplicates": true,
+    "no_publish_or_ack_transport_errors": true,
+    "same_binary_hashes_as_archive": true,
+    "same_client_workload_and_limits_as_first_arm": true,
+    "broker_diff_is_only_memtable": true
+  },
+  "02-8MiB": {
+    "standalone": true,
+    "sustained": true,
+    "valid_clock": true,
+    "all_offered_accepted_received": true,
+    "no_duplicates": true,
+    "no_publish_or_ack_transport_errors": true,
+    "same_binary_hashes_as_archive": true,
+    "same_client_workload_and_limits_as_first_arm": true,
+    "broker_diff_is_only_memtable": true
+  },
+  "03-8MiB": {
+    "standalone": true,
+    "sustained": true,
+    "valid_clock": true,
+    "all_offered_accepted_received": true,
+    "no_duplicates": true,
+    "no_publish_or_ack_transport_errors": true,
+    "same_binary_hashes_as_archive": true,
+    "same_client_workload_and_limits_as_first_arm": true,
+    "broker_diff_is_only_memtable": true
+  },
+  "04-128MiB": {
+    "standalone": true,
+    "sustained": true,
+    "valid_clock": true,
+    "all_offered_accepted_received": true,
+    "no_duplicates": true,
+    "no_publish_or_ack_transport_errors": true,
+    "same_binary_hashes_as_archive": true,
+    "same_client_workload_and_limits_as_first_arm": true,
+    "broker_diff_is_only_memtable": true
+  },
+  "replay-90s-128MiB": {
+    "exact_archived_config_match": true,
+    "same_binary_hashes_as_archive": true,
+    "all_offered_accepted_received": true,
+    "no_duplicates": true,
+    "valid_clock": true,
+    "no_publish_or_ack_transport_errors": true
+  }
+}

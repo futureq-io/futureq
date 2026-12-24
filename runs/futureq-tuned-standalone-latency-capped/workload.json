@@ -1,0 +1,32 @@
+{
+  "client_args": [
+    "-seed",
+    "futureq-bench-0:8443",
+    "-standalone",
+    "-sustained",
+    "-rate",
+    "5000",
+    "-duration",
+    "1200s",
+    "-drain",
+    "60s",
+    "-producers",
+    "4",
+    "-consumers-per-follower",
+    "32",
+    "-topic",
+    "cluster3-cachegone10k-b10d0f45",
+    "-rng-seed",
+    "42",
+    "-samples",
+    "/artifacts/samples.jsonl",
+    "-create-topic"
+  ],
+  "payload_bytes": 200,
+  "shards": 16,
+  "shard_workers": 2,
+  "heap": "4ary",
+  "broker_limits": "6 CPU / 1024 MiB",
+  "client_limits": "4 CPU / 2 GiB",
+  "sample_interval_seconds": 5.0
+}

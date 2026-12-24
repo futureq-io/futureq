@@ -1,0 +1,70 @@
+{
+  "accepted_rate_rps": 4999.992019612737,
+  "admission_declined": 0,
+  "admission_limit_rps": 0,
+  "base_rate_rps": 5000,
+  "clock_calibration": {
+    "futureq-bench-0:8443": {
+      "offset_lower_ms": -0.476806640625,
+      "offset_upper_ms": 0.051513671875,
+      "uncertainty_ms": 0.26416015625,
+      "samples": 6000000,
+      "valid": true
+    }
+  },
+  "clock_valid": true,
+  "consumer_ack_send_failures": 0,
+  "consumer_ack_sent": 6000000,
+  "consumer_deliveries": {
+    "futureq-bench-0:8443": 6000000
+  },
+  "consumer_reconnects": 0,
+  "consumer_stream_errors": 0,
+  "deadline_violations": 1798,
+  "drain_started_at": "2026-12-23T11:46:02.890417502Z",
+  "drain_stopped_at": "2026-12-23T11:46:22.296835511Z",
+  "duplicates": 0,
+  "early": 0,
+  "elapsed_publish_seconds": 1200.001915296,
+  "invalid": 0,
+  "lateness_ms": {
+    "count": 6000000,
+    "max_ms": 82.80835351563292,
+    "mean_ms": 0.784459223958206,
+    "p50_ms": 0.48,
+    "p95_ms": 2.18,
+    "p99_ms": 4.69
+  },
+  "missing": 0,
+  "observed_unacknowledged": 0,
+  "offer_queue_drops": 0,
+  "offered": 6000000,
+  "passed": false,
+  "prefill": false,
+  "publish_ack_ms": {
+    "count": 96000,
+    "mean_ms": 8.666605760416681,
+    "p50_ms": 11.753,
+    "p95_ms": 14.325,
+    "p99_ms": 17.048,
+    "max_ms": 106.064
+  },
+  "publish_batches": 96000,
+  "publish_duration_seconds": 1200,
+  "publish_errors": 0,
+  "publish_started_at": "2026-12-23T11:26:02.875612627Z",
+  "publish_stopped_at": "2026-12-23T11:46:02.890379002Z",
+  "raw_samples_file": "/artifacts/samples.jsonl",
+  "received_unique": 6000000,
+  "sample_stride": 1024,
+  "sent": 6000000,
+  "standalone": true,
+  "sustained": true,
+  "timing_histogram_us": [
+    10,
+    100,
+    1000,
+    10000
+  ],
+  "topic_count": 1
+}

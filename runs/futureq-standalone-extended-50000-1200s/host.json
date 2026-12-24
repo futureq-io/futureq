@@ -1,0 +1,7 @@
+{
+  "OSType": "linux",
+  "Architecture": "aarch64",
+  "NCPU": 8,
+  "MemTotal": 12529250304,
+  "Driver": "overlayfs"
+}

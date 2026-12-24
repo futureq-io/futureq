@@ -1,0 +1,342 @@
+{
+  "accepted_rate_rps": 4999.975178289891,
+  "base_rate_rps": 5000,
+  "burst_rate_rps": 5000,
+  "burst_ticks": 0,
+  "bursts_enabled": false,
+  "clock_calibration": {
+    "futureq-bench-0:8443": {
+      "offset_lower_ms": -2.248046875,
+      "offset_upper_ms": 0.080810546875,
+      "uncertainty_ms": 1.1644287109375,
+      "samples": 150000,
+      "valid": true
+    }
+  },
+  "clock_method": "intersection of leader enqueue between client publish-send-start and broker-ACK-receipt, including 1ms timestamp quantization; publishing broker minus runner offset; empty intersections or uncertainty over configured limit invalidate SLA assessment",
+  "clock_valid": true,
+  "consume_from_leader": false,
+  "consumer_ack_abandoned": 0,
+  "consumer_ack_enqueue_wait_ms": {
+    "count": 150000,
+    "mean_ms": 0.0004899291399998255,
+    "p50_ms": 0.000375,
+    "p95_ms": 0.000875,
+    "p99_ms": 0.001542,
+    "max_ms": 0.150167
+  },
+  "consumer_ack_pending_at_exit": 0,
+  "consumer_ack_queue_capacity_per_stream": 512,
+  "consumer_ack_queue_peak_per_stream": 3,
+  "consumer_ack_send_failures": 0,
+  "consumer_ack_send_ms": {
+    "count": 150000,
+    "mean_ms": 0.0015116462266663527,
+    "p50_ms": 0.001041,
+    "p95_ms": 0.002791,
+    "p99_ms": 0.012333,
+    "max_ms": 0.686208
+  },
+  "consumer_ack_sent": 150000,
+  "consumer_connections": 32,
+  "consumer_deliveries": {
+    "futureq-bench-1:8443": 74836,
+    "futureq-bench-2:8443": 75164
+  },
+  "consumer_reconnects": 0,
+  "consumer_start_at": "2026-12-23T12:14:27.913044375Z",
+  "consumer_stream_errors": 0,
+  "consumer_stream_events": null,
+  "consumer_targets": [
+    "futureq-bench-1:8443",
+    "futureq-bench-2:8443"
+  ],
+  "consumers_per_broker": 16,
+  "consumers_per_follower": 16,
+  "consumers_ready_at": "2026-12-23T12:14:27.92816575Z",
+  "deadline_ms": 50,
+  "deadline_violations": 0,
+  "drain_seconds": 19.460444009,
+  "drain_started_at": "2026-12-23T12:14:59.931883542Z",
+  "drain_stopped_at": "2026-12-23T12:15:19.392327385Z",
+  "duplicates": 0,
+  "early": 0,
+  "elapsed_publish_seconds": 30.000148931,
+  "follower_deliveries": {
+    "futureq-bench-1:8443": 74836,
+    "futureq-bench-2:8443": 75164
+  },
+  "followers": [
+    "futureq-bench-1:8443",
+    "futureq-bench-2:8443"
+  ],
+  "invalid": 0,
+  "lateness_ms": {
+    "count": 150000,
+    "mean_ms": -0.1827324951171875,
+    "p50_ms": -0.2969970703125,
+    "p95_ms": 1.0452880859375,
+    "p99_ms": 2.0487060546875,
+    "max_ms": 16.0760498046875
+  },
+  "leader": "futureq-bench-0:8443",
+  "max_lateness_upper_bound_ms": 17.240478515625,
+  "missing": 0,
+  "missing_ids": [],
+  "modes": [
+    {
+      "actual_ms": {
+        "count": 21450,
+        "mean_ms": 1001.1138998761655,
+        "p50_ms": 1000.7462158203125,
+        "p95_ms": 1164.0496826171875,
+        "p99_ms": 1231.7862548828125,
+        "max_ms": 1439.4263916015625
+      },
+      "definite_deadline_violations": 0,
+      "lateness_ms": {
+        "count": 21450,
+        "mean_ms": -0.20689266462703962,
+        "p50_ms": -0.3782958984375,
+        "p95_ms": 1.0281982421875,
+        "p99_ms": 2.1251220703125,
+        "max_ms": 15.4075927734375
+      },
+      "missing": 0,
+      "requested_ms": {
+        "count": 21450,
+        "mean_ms": 1001.3207925407926,
+        "p50_ms": 1001,
+        "p95_ms": 1164,
+        "p99_ms": 1232,
+        "max_ms": 1439
+      },
+      "sent": 21450,
+      "target_ms": 1000
+    },
+    {
+      "actual_ms": {
+        "count": 21550,
+        "mean_ms": 1999.0946628140407,
+        "p50_ms": 1998.7584228515625,
+        "p95_ms": 2326.8355712890625,
+        "p99_ms": 2469.9659423828125,
+        "max_ms": 2858.4488525390625
+      },
+      "definite_deadline_violations": 0,
+      "lateness_ms": {
+        "count": 21550,
+        "mean_ms": -0.20264577064602668,
+        "p50_ms": -0.3629150390625,
+        "p95_ms": 1.0518798828125,
+        "p99_ms": 2.1021728515625,
+        "max_ms": 14.6136474609375
+      },
+      "missing": 0,
+      "requested_ms": {
+        "count": 21550,
+        "mean_ms": 1999.2973085846868,
+        "p50_ms": 1999,
+        "p95_ms": 2327,
+        "p99_ms": 2470,
+        "max_ms": 2859
+      },
+      "sent": 21550,
+      "target_ms": 2000
+    },
+    {
+      "actual_ms": {
+        "count": 21331,
+        "mean_ms": 3001.86950641246,
+        "p50_ms": 2999.1595458984375,
+        "p95_ms": 3496.3321533203125,
+        "p99_ms": 3712.9588623046875,
+        "max_ms": 4155.0369873046875
+      },
+      "definite_deadline_violations": 0,
+      "lateness_ms": {
+        "count": 21331,
+        "mean_ms": -0.19771969039521411,
+        "p50_ms": -0.3177490234375,
+        "p95_ms": 1.0238037109375,
+        "p99_ms": 2.0582275390625,
+        "max_ms": 15.0567626953125
+      },
+      "missing": 0,
+      "requested_ms": {
+        "count": 21331,
+        "mean_ms": 3002.067226102855,
+        "p50_ms": 2999,
+        "p95_ms": 3496,
+        "p99_ms": 3714,
+        "max_ms": 4155
+      },
+      "sent": 21331,
+      "target_ms": 3000
+    },
+    {
+      "actual_ms": {
+        "count": 21495,
+        "mean_ms": 4002.33297650412,
+        "p50_ms": 4003.1964111328125,
+        "p95_ms": 4654.2120361328125,
+        "p99_ms": 4959.1414794921875,
+        "max_ms": 5606.2061767578125
+      },
+      "definite_deadline_violations": 0,
+      "lateness_ms": {
+        "count": 21495,
+        "mean_ms": -0.19626285387044953,
+        "p50_ms": -0.3194580078125,
+        "p95_ms": 1.0103759765625,
+        "p99_ms": 2.0535888671875,
+        "max_ms": 15.4661865234375
+      },
+      "missing": 0,
+      "requested_ms": {
+        "count": 21495,
+        "mean_ms": 4002.5292393579903,
+        "p50_ms": 4003,
+        "p95_ms": 4655,
+        "p99_ms": 4960,
+        "max_ms": 5607
+      },
+      "sent": 21495,
+      "target_ms": 4000
+    },
+    {
+      "actual_ms": {
+        "count": 21358,
+        "mean_ms": 4996.914381924366,
+        "p50_ms": 4995.3045654296875,
+        "p95_ms": 5816.9925537109375,
+        "p99_ms": 6181.8189697265625,
+        "max_ms": 7026.4735107421875
+      },
+      "definite_deadline_violations": 0,
+      "lateness_ms": {
+        "count": 21358,
+        "mean_ms": -0.1882494081550239,
+        "p50_ms": -0.3150634765625,
+        "p95_ms": 1.0301513671875,
+        "p99_ms": 1.9774169921875,
+        "max_ms": 16.0760498046875
+      },
+      "missing": 0,
+      "requested_ms": {
+        "count": 21358,
+        "mean_ms": 4997.102631332522,
+        "p50_ms": 4995,
+        "p95_ms": 5817,
+        "p99_ms": 6182,
+        "max_ms": 7027
+      },
+      "sent": 21358,
+      "target_ms": 5000
+    },
+    {
+      "actual_ms": {
+        "count": 21592,
+        "mean_ms": 5994.958045385642,
+        "p50_ms": 5991.9710693359375,
+        "p95_ms": 6977.6739501953125,
+        "p99_ms": 7380.2723388671875,
+        "max_ms": 8241.395385742188
+      },
+      "definite_deadline_violations": 0,
+      "lateness_ms": {
+        "count": 21592,
+        "mean_ms": -0.18038551469077088,
+        "p50_ms": -0.2955322265625,
+        "p95_ms": 1.0465087890625,
+        "p99_ms": 2.0152587890625,
+        "max_ms": 15.8560791015625
+      },
+      "missing": 0,
+      "requested_ms": {
+        "count": 21592,
+        "mean_ms": 5995.138430900333,
+        "p50_ms": 5992,
+        "p95_ms": 6978,
+        "p99_ms": 7380,
+        "max_ms": 8242
+      },
+      "sent": 21592,
+      "target_ms": 6000
+    },
+    {
+      "actual_ms": {
+        "count": 21224,
+        "mean_ms": 14996.31887172062,
+        "p50_ms": 14997.998901367188,
+        "p95_ms": 17477.238891601562,
+        "p99_ms": 18542.668823242188,
+        "max_ms": 21429.983276367188
+      },
+      "definite_deadline_violations": 0,
+      "lateness_ms": {
+        "count": 21224,
+        "mean_ms": -0.10616597255759988,
+        "p50_ms": -0.2325439453125,
+        "p95_ms": 1.1043701171875,
+        "p99_ms": 2.0242919921875,
+        "max_ms": 15.4085693359375
+      },
+      "missing": 0,
+      "requested_ms": {
+        "count": 21224,
+        "mean_ms": 14996.425037693178,
+        "p50_ms": 14998,
+        "p95_ms": 17478,
+        "p99_ms": 18542,
+        "max_ms": 21430
+      },
+      "sent": 21224,
+      "target_ms": 15000
+    }
+  ],
+  "observed_unacknowledged": 0,
+  "offer_queue_drops": 0,
+  "offered": 150000,
+  "offered_rate_rps": 5000,
+  "passed": false,
+  "possible_deadline_violations": 0,
+  "prefill": false,
+  "producer_connections": 4,
+  "publish_ack_ms": {
+    "count": 2400,
+    "mean_ms": 12.136735416666667,
+    "p50_ms": 11.622,
+    "p95_ms": 16.991,
+    "p99_ms": 23.428,
+    "max_ms": 132.368
+  },
+  "publish_batches": 2400,
+  "publish_duration_seconds": 30,
+  "publish_errors": 0,
+  "publish_started_at": "2026-12-23T12:14:29.930135251Z",
+  "publish_stopped_at": "2026-12-23T12:14:59.931859501Z",
+  "raw_samples_file": "/artifacts/samples.jsonl",
+  "received_unique": 150000,
+  "rng_seed": 42,
+  "sent": 150000,
+  "standalone": false,
+  "sustained": true,
+  "topic": "cluster3-cachegone10k-b10d0f45",
+  "topology_deviations": 0,
+  "topology_events": null,
+  "topology_poll_count": 514,
+  "topology_poll_duration_ms": {
+    "count": 514,
+    "mean_ms": 1.3700024357976648,
+    "p50_ms": 1.11475,
+    "p95_ms": 3.274541,
+    "p99_ms": 5.505542,
+    "max_ms": 8.377416
+  },
+  "topology_poll_enabled": true,
+  "topology_poll_errors": 0,
+  "topology_poll_interval_ms": 100,
+  "topology_poll_timeout_ms": 1000,
+  "uncertain_early": 144351
+}
