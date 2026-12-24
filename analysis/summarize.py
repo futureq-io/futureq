@@ -528,7 +528,7 @@ def render_figure(rows, target):
                               [point["p99_ms"] for point in samples], **fmt)
     test_rates = sorted({row["offer_rate"] / 1000 for series in pressure.values() for row in series})
     axes[0].plot(test_rates, test_rates, color="0.55", linestyle=":", linewidth=0.8)
-    axes[0].set_ylabel("Delivered (thousand/s)", fontsize=9)
+    axes[0].set_ylabel("Delivered (10³/s)", fontsize=9)
     axes[0].set_ylim(bottom=0)
     axes[1].set_ylabel("p99 lateness (ms)", fontsize=9)
     axes[1].set_yscale("symlog", linthresh=1)
